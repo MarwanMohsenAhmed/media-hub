@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-types",
+    "crates/core-storage",
+    "crates/core-router",
+    "crates/core-youtube",
+    "crates/core-downloader",
+    "crates/core-sniffer",
+    "crates/app-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+# Internal workspace crates
+core-types = { path = "crates/core-types" }
+core-storage = { path = "crates/core-storage" }
+core-router = { path = "crates/core-router" }
+core-youtube = { path = "crates/core-youtube" }
+core-downloader = { path = "crates/core-downloader" }
+core-sniffer = { path = "crates/core-sniffer" }
+
+# UI framework (official Zed GPUI 0.3.0 + platform backend)
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
+
+# Async runtime & messaging
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+async-channel = "2"
+async-trait = "0.1"
+
+# Storage & OS paths (Phase 2)
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
+directories = "6"
+
+# YouTube engine & HTTP thumbnail cache (Phase 3, rustls TLS — no system OpenSSL)
+rustypipe = { version = "0.11.4", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+sha2 = "0.10"
+
+# Serialization, URLs, IDs & Errors
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+anyhow = "1"
+thiserror = "2"
