@@ -172,10 +172,10 @@ fn youtube_intent(url: &Url) -> Option<RouteIntent> {
                     _ => {}
                 }
             }
-            if let Some(id) = video_id.as_deref() {
-                if let Some(intent) = video_intent(id) {
-                    return Some(intent);
-                }
+            if let Some(id) = video_id.as_deref()
+                && let Some(intent) = video_intent(id)
+            {
+                return Some(intent);
             }
             playlist_id.as_deref().and_then(playlist_intent)
         }
@@ -452,6 +452,144 @@ mod tests {
         );
         assert_eq!(extract_youtube_video_id("too-short"), None);
         assert_eq!(extract_youtube_video_id("https://example.com/page"), None);
+        assert_eq!(extract_youtube_video_id(""), None);
+    }
+
+    #[test]
+    fn phase_1_2_youtube_video_urls() {
+        let cases = [
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s", ID),
+            ("https://m.youtube.com/watch?v=dQw4w9WgXcQ", ID),
+            (
+                "https://music.youtube.com/watch?v=aB3_dE6-gH9",
+                "aB3_dE6-gH9",
+            ),
+            ("youtu.be/dQw4w9WgXcQ?si=xyz", ID),
+            ("https://youtube.com/shorts/abcdefghijk", "abcdefghijk"),
+            ("https://www.youtube.com/live/1234567890_", "1234567890_"),
+            ("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ", ID),
+        ];
+        for (input, video_id) in cases {
+            assert_eq!(
+                classify(input),
+                RouteIntent::YouTubeVideo {
+                    video_id: video_id.to_string(),
+                    url: format!("https://www.youtube.com/watch?v={video_id}"),
+                },
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase_1_2_youtube_playlists_and_channels() {
+        assert_eq!(
+            classify("https://www.youtube.com/playlist?list=PL5dDx681T4bR7ZF1IuWzOv1omlRbE7PiJ"),
+            RouteIntent::YouTubePlaylist {
+                playlist_id: "PL5dDx681T4bR7ZF1IuWzOv1omlRbE7PiJ".to_string(),
+                url: "https://www.youtube.com/playlist?list=\
+                      PL5dDx681T4bR7ZF1IuWzOv1omlRbE7PiJ"
+                    .to_string(),
+            }
+        );
+        assert_eq!(
+            classify("https://www.youtube.com/@mkbhd"),
+            RouteIntent::YouTubeChannel {
+                channel_ref: "@mkbhd".to_string(),
+                url: "https://www.youtube.com/@mkbhd".to_string(),
+            }
+        );
+        assert_eq!(
+            classify("https://www.youtube.com/channel/UCBJycsmduvYEL83R_U4JriQ"),
+            RouteIntent::YouTubeChannel {
+                channel_ref: "UCBJycsmduvYEL83R_U4JriQ".to_string(),
+                url: "https://www.youtube.com/channel/UCBJycsmduvYEL83R_U4JriQ".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn phase_1_2_external_platforms_and_direct_media() {
+        let cases = [
+            ("https://www.tiktok.com/@user/video/123", Platform::TikTok),
+            (
+                "https://www.instagram.com/reel/abc123/",
+                Platform::Instagram,
+            ),
+            ("https://x.com/user/status/123", Platform::TwitterX),
+            ("https://twitter.com/user/status/123", Platform::TwitterX),
+            ("https://www.twitch.tv/somechannel", Platform::Twitch),
+            ("https://vimeo.com/123456789", Platform::Vimeo),
+            (
+                "https://soundcloud.com/artist/some-track",
+                Platform::SoundCloud,
+            ),
+            ("https://fb.watch/abc123/", Platform::Facebook),
+            (
+                "https://cdn.example.com/video/clip.mp4?token=abc",
+                Platform::DirectMedia,
+            ),
+            ("https://example.com/some/article", Platform::GenericWeb),
+        ];
+        for (input, platform) in cases {
+            match classify(input) {
+                RouteIntent::ExternalMediaUrl { url, platform: got } => {
+                    assert_eq!(got, platform, "input: {input}");
+                    assert!(url.starts_with("https://"), "input: {input}");
+                }
+                other => panic!("input {input} classified as {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn phase_1_2_search_queries_and_edge_cases() {
+        assert_eq!(classify(""), RouteIntent::Empty);
+        assert_eq!(classify("   "), RouteIntent::Empty);
+        assert_eq!(
+            classify("programming"),
+            RouteIntent::SearchQuery("programming".to_string())
+        );
+        assert_eq!(
+            classify("best rust tutorials for beginners"),
+            RouteIntent::SearchQuery("best rust tutorials for beginners".to_string())
+        );
+        // Multi-word Arabic query, written with escapes so the source
+        // stays ASCII: the text is an Arabic search phrase.
+        let arabic_query = "\u{0623}\u{063a}\u{0627}\u{0646}\u{064a} \
+                            \u{0639}\u{0631}\u{0628}\u{064a}\u{0629} \
+                            \u{0642}\u{062f}\u{064a}\u{0645}\u{0629}";
+        assert_eq!(
+            classify(arabic_query),
+            RouteIntent::SearchQuery(arabic_query.to_string())
+        );
+
+        // A ?v= parameter alone does not make a URL a YouTube video.
+        match classify("https://example.com/watch?v=dQw4w9WgXcQ") {
+            RouteIntent::ExternalMediaUrl { platform, .. } => {
+                assert_eq!(platform, Platform::GenericWeb);
+            }
+            other => panic!("non-YouTube ?v= URL classified as {other:?}"),
+        }
+    }
+
+    #[test]
+    fn phase_1_2_extract_youtube_video_id() {
+        assert_eq!(extract_youtube_video_id(ID).as_deref(), Some(ID));
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ").as_deref(),
+            Some(ID)
+        );
+        assert_eq!(
+            extract_youtube_video_id("youtu.be/dQw4w9WgXcQ?si=xyz").as_deref(),
+            Some(ID)
+        );
+        assert_eq!(extract_youtube_video_id("not a video id!"), None);
+        assert_eq!(extract_youtube_video_id("short"), None);
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/@mkbhd"),
+            None
+        );
         assert_eq!(extract_youtube_video_id(""), None);
     }
 
