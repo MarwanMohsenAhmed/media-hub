@@ -86,9 +86,11 @@ pub struct ToolInfo {
 }
 
 impl ToolInfo {
-    /// Ready to use: an executable was found for this tool.
+    /// Ready to use: an executable was found AND it answered a
+    /// version probe. A broken shim on PATH (found, but failing
+    /// to run) is not ready; setup should install a managed copy.
     pub fn is_ready(&self) -> bool {
-        self.path.is_some()
+        self.path.is_some() && self.version.is_some()
     }
 }
 
@@ -200,7 +202,7 @@ mod tests {
         Some(ToolInfo {
             kind,
             path: ready.then(|| PathBuf::from(kind.executable_name())),
-            version: None,
+            version: ready.then(|| "1.0.0".to_string()),
             is_managed: ready,
         })
     }
@@ -280,7 +282,9 @@ mod tests {
         let info = detect::inspect_tool(&dir, ToolKind::YtDlp).await;
         assert_eq!(info.path, Some(exe));
         assert!(info.is_managed);
-        assert!(info.is_ready());
+        // Found but not runnable (fake bytes, no version answer):
+        // not ready, so setup would install a working copy.
+        assert!(!info.is_ready());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -1,0 +1,20 @@
+[package]
+name = "mh-cli"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "mh-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+mh-downloader.workspace = true
+mh-router.workspace = true
+mh-tools.workspace = true
+mh-youtube.workspace = true
+tokio.workspace = true

@@ -7,6 +7,7 @@ members = [
     "engines/mh-thumbnails",
     "engines/mh-youtube",
     "engines/mh-downloader",
+    "apps/mh-cli",
 ]
 
 [workspace.package]
@@ -14,6 +15,7 @@ version = "3.0.0"
 edition = "2024"
 
 [workspace.dependencies]
+anyhow = "1"
 async-channel = "2"
 directories = "6"
 futures-util = "0.3"
@@ -40,7 +42,7 @@ tar = "0.4"
 thiserror = "2"
 mh-downloader = { path = "engines/mh-downloader" }
 tokio-util = { version = "0.7", features = ["rt"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util", "net", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util", "net", "process", "signal"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 xz2 = "0.1"
