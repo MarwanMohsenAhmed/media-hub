@@ -1,0 +1,15 @@
+[package]
+name = "mh-youtube"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures-util.workspace = true
+reqwest.workspace = true
+rustypipe.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
