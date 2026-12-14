@@ -6,6 +6,7 @@
 //! [`types::DownloaderConfig`]; only apps may compose engines.
 
 pub mod probe;
+pub mod runner;
 pub mod types;
 
 /// Cancellation handle for running jobs, re-exported so callers do
