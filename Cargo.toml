@@ -8,6 +8,7 @@ members = [
     "engines/mh-youtube",
     "engines/mh-downloader",
     "apps/mh-cli",
+    "apps/mh-desktop",
 ]
 
 [workspace.package]
@@ -15,6 +16,9 @@ version = "3.0.0"
 edition = "2024"
 
 [workspace.dependencies]
+open = "5"
+gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
+gpui = "0.3.0"
 anyhow = "1"
 async-channel = "2"
 directories = "6"
