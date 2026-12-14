@@ -5,8 +5,9 @@
 //! workspace crate. Only apps may compose engines together.
 //!
 //! Detection (managed bin directory, PATH, user-local directories,
-//! and version probing) lives in [`detect`]. Downloading plus archive
-//! extraction lands in [`install`] in Task 2.3.
+//! and version probing) lives in [`detect`]; downloading official
+//! release builds into the managed bin directory lives in
+//! [`install`].
 
 pub mod detect;
 pub mod install;
@@ -171,14 +172,15 @@ impl ToolManager {
     }
 
     /// Install or update a tool in the managed bin directory,
-    /// reporting progress when a channel is provided. The real
-    /// download and extraction lands in Task 2.3.
+    /// reporting progress when a channel is provided, then inspect
+    /// the result so the caller gets its path and version.
     pub async fn install_or_update(
         &self,
         kind: ToolKind,
         progress: Option<Sender<InstallProgress>>,
     ) -> Result<ToolInfo, ToolError> {
-        install::install_or_update(&self.bin_dir, kind, progress).await
+        install::install_tool(&self.bin_dir, kind, progress).await?;
+        Ok(detect::inspect_tool(&self.bin_dir, kind).await)
     }
 }
 
@@ -265,15 +267,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_stub_reports_progress_and_errors() {
-        let (sender, receiver) = async_channel::bounded(4);
-        let manager = ToolManager::with_bin_dir(PathBuf::from("bin"));
-        let result = manager
-            .install_or_update(ToolKind::YtDlp, Some(sender))
-            .await;
-        assert!(matches!(result, Err(ToolError::Archive(_))));
-        let progress = receiver.recv().await.unwrap();
-        assert_eq!(progress.tool, ToolKind::YtDlp);
-        assert!(!progress.done);
+    async fn finds_managed_binary_first() {
+        let dir =
+            std::env::temp_dir().join(format!("mh-tools-managed-first-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(ToolKind::YtDlp.executable_name());
+        std::fs::write(&exe, b"fake").unwrap();
+
+        let manager = ToolManager::with_bin_dir(dir.clone());
+        assert_eq!(manager.find(ToolKind::YtDlp), Some(exe.clone()));
+
+        let info = detect::inspect_tool(&dir, ToolKind::YtDlp).await;
+        assert_eq!(info.path, Some(exe));
+        assert!(info.is_managed);
+        assert!(info.is_ready());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn toolchain_snapshot_all_ready_logic() {
+        let ready = ToolchainSnapshot {
+            ytdlp: info(ToolKind::YtDlp, true),
+            ffmpeg: info(ToolKind::Ffmpeg, true),
+            deno: None,
+        };
+        // Deno is optional: yt-dlp + ffmpeg are enough.
+        assert!(ready.all_ready());
+
+        let no_ytdlp = ToolchainSnapshot {
+            ytdlp: info(ToolKind::YtDlp, false),
+            ..ready.clone()
+        };
+        assert!(!no_ytdlp.all_ready());
+
+        let no_ffmpeg = ToolchainSnapshot {
+            ffmpeg: None,
+            ..ready
+        };
+        assert!(!no_ffmpeg.all_ready());
     }
 }

@@ -28,9 +28,6 @@ codegen-units = 1
 strip = "symbols"
 
 # Engine pins (mh-router, mh-tools) are consumed by apps in later
-# phases, and mh-tools declares its download/archive dependencies
-# ahead of the install logic in Task 2.3. Drop these allows once
-# every pin and declared dependency has a real consumer.
+# phases. Drop this allow once every pin has a real consumer.
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"
-unused_dependencies = "allow"

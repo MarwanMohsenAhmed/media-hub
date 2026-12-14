@@ -191,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_version_shapes() {
+    fn version_string_parsing() {
         assert_eq!(
             parse_version(ToolKind::YtDlp, "2026.01.15\n").as_deref(),
             Some("2026.01.15")
