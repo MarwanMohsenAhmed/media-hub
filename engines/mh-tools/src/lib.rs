@@ -4,9 +4,9 @@
 //! Standalone by design: this crate must never depend on any other
 //! workspace crate. Only apps may compose engines together.
 //!
-//! Task 2.1 defines the public API. Real detection (PATH search and
-//! version probing) lands in [`detect`] in Task 2.2, and downloading
-//! plus archive extraction lands in [`install`] in Task 2.3.
+//! Detection (managed bin directory, PATH, user-local directories,
+//! and version probing) lives in [`detect`]. Downloading plus archive
+//! extraction lands in [`install`] in Task 2.3.
 
 pub mod detect;
 pub mod install;
@@ -150,23 +150,23 @@ impl ToolManager {
         &self.bin_dir
     }
 
-    /// Locate a tool. Task 2.1 checks the managed bin directory only;
-    /// PATH search arrives with real detection in Task 2.2.
+    /// Locate a tool: managed bin directory first, then system
+    /// `PATH`, then common user-local directories.
     pub fn find(&self, kind: ToolKind) -> Option<PathBuf> {
-        detect::find_managed(&self.bin_dir, kind)
+        detect::find_binary(&self.bin_dir, kind)
     }
 
     /// Probe all three tools concurrently.
     pub async fn inspect_all(&self) -> ToolchainSnapshot {
         let (ytdlp, ffmpeg, deno) = tokio::join!(
-            detect::inspect(&self.bin_dir, ToolKind::YtDlp),
-            detect::inspect(&self.bin_dir, ToolKind::Ffmpeg),
-            detect::inspect(&self.bin_dir, ToolKind::Deno),
+            detect::inspect_tool(&self.bin_dir, ToolKind::YtDlp),
+            detect::inspect_tool(&self.bin_dir, ToolKind::Ffmpeg),
+            detect::inspect_tool(&self.bin_dir, ToolKind::Deno),
         );
         ToolchainSnapshot {
-            ytdlp,
-            ffmpeg,
-            deno,
+            ytdlp: Some(ytdlp),
+            ffmpeg: Some(ffmpeg),
+            deno: Some(deno),
         }
     }
 
@@ -252,12 +252,14 @@ mod tests {
 
         let manager = ToolManager::with_bin_dir(dir.clone());
         assert_eq!(manager.bin_dir(), dir.as_path());
+        // Managed copy wins regardless of what the machine has on PATH.
         assert_eq!(manager.find(ToolKind::YtDlp), Some(exe));
-        assert_eq!(manager.find(ToolKind::Ffmpeg), None);
 
         let snapshot = manager.inspect_all().await;
         assert!(snapshot.ytdlp_path().is_some());
-        assert!(!snapshot.all_ready());
+        // The managed copy is the one in use, whatever else the
+        // machine happens to have on PATH.
+        assert!(snapshot.ytdlp.as_ref().is_some_and(|info| info.is_managed));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
