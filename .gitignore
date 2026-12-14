@@ -1,0 +1,20 @@
+# Rust build output
+/target
+**/*.rs.bk
+*.pdb
+
+# Local environment and secrets
+.env
+.env.local
+
+# Logs and runtime data
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/

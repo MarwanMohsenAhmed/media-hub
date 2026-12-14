@@ -6,8 +6,8 @@ media without the Electron bloat. Rebuilt from scratch.
 ## Status
 
 Fresh start. The previous codebase was cleared in December 2026, and the
-new implementation will land here piece by piece. Until the first code
-drop, this repository holds only this README and the landing page.
+new implementation will land here piece by piece. The Cargo workspace
+scaffold is in place; the first crates have not landed yet.
 
 The landing page is live at
 [marwanmohsenahmed.github.io/media-hub](https://marwanmohsenahmed.github.io/media-hub/),
@@ -33,13 +33,26 @@ installation and usage will appear here as the rebuild lands.
 
 | Path | What it is |
 | --- | --- |
+| `Cargo.toml` | Workspace manifest: shared dependencies and release profile |
+| `engines/` | Engine crates (downloader, player, sniffer, storage) |
+| `apps/` | Application crates (the desktop app) |
 | `docs/` | Landing page, served by GitHub Pages |
 | `README.md` | This file |
 
-Source directories will be added as the new implementation takes shape.
+`engines/` and `apps/` currently hold only `.gitkeep` placeholders so the
+workspace member globs resolve before the first crate lands.
 
 ## Development
 
-Nothing to build yet. Setup and build instructions will be added together
-with the first code drop, and every command listed here will be one that
-actually runs.
+There is nothing to build yet, but the workspace manifest must always
+parse cleanly:
+
+```sh
+cargo metadata --no-deps
+```
+
+Shared external crates are pinned once under `[workspace.dependencies]`
+in the root `Cargo.toml`; member crates inherit them with
+`workspace = true` instead of repeating versions. Build and run
+instructions will be added together with the first app crate, and every
+command listed here will be one that actually runs.
