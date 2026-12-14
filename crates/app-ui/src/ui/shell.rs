@@ -45,6 +45,7 @@ use crate::theme::{RADIUS_SM, TEXT_SM, Theme, ThemeMode};
 use crate::thumbnails::{ThumbnailCache, ThumbnailCacheEntity};
 use crate::ui::components::scrollbar::ScrollbarDrag;
 use crate::ui::text_input::{TextInput, TextInputEvent};
+use crate::updater::{self, AppUpdateState};
 
 actions!(
     media_hub,
@@ -107,6 +108,7 @@ pub struct AppShell {
     pub batch_updating_tools: bool,
     pub doctor_report: Option<DoctorReport>,
     pub doctor_running: bool,
+    pub app_update: AppUpdateState,
     pub main_stage_scroll: ScrollHandle,
     pub inspector_scroll: ScrollHandle,
     pub home_scroll: UniformListScrollHandle,
@@ -237,6 +239,7 @@ impl AppShell {
             batch_updating_tools: false,
             doctor_report: None,
             doctor_running: false,
+            app_update: AppUpdateState::Idle,
             main_stage_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
             home_scroll: UniformListScrollHandle::new(),
@@ -252,6 +255,7 @@ impl AppShell {
         }
         shell.refresh_engine_status(cx);
         shell.load_home_feed(FeedCategory::Trending, false, cx);
+        shell.run_startup_auto_updates(cx);
         shell
     }
 
@@ -526,6 +530,218 @@ impl AppShell {
                 };
                 eprintln!("[MediaHub] {msg} (latest={:?})", shell.latest_tool_versions);
                 shell.push_auto_toast(msg, ToastKind::Info, cx);
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn outdated_tool_count(&self) -> usize {
+        [
+            (
+                self.engine_status.ytdlp_version.as_deref(),
+                self.latest_tool_versions
+                    .get(&ManagedToolId::YtDlp)
+                    .map(String::as_str),
+                self.engine_status.ytdlp_path.is_some(),
+            ),
+            (
+                self.engine_status.deno_version.as_deref(),
+                self.latest_tool_versions
+                    .get(&ManagedToolId::Deno)
+                    .map(String::as_str),
+                self.engine_status.deno_path.is_some(),
+            ),
+            (
+                self.engine_status.botguard_version.as_deref(),
+                self.latest_tool_versions
+                    .get(&ManagedToolId::BotGuard)
+                    .map(String::as_str),
+                self.engine_status.botguard_path.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter(|(local, remote, installed)| {
+            *installed
+                && matches!(
+                    (local, remote),
+                    (Some(l), Some(r)) if !core_youtube::versions_match(l, r) && !r.starts_with(l)
+                )
+        })
+        .count()
+    }
+
+    pub fn check_app_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.app_update,
+            AppUpdateState::Checking | AppUpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.app_update = AppUpdateState::Checking;
+        cx.notify();
+
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move { updater::check_latest_app_release().await },
+            move |shell, result, cx| {
+                match result {
+                    Ok(Some(info)) => {
+                        let ver = info.version.clone();
+                        shell.app_update = AppUpdateState::Available(info);
+                        shell.push_auto_toast(
+                            format!("MediaHub v{ver} is available — open Settings to update"),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                    Ok(None) => {
+                        shell.app_update = AppUpdateState::UpToDate;
+                        if manual {
+                            shell.push_auto_toast(
+                                format!("MediaHub v{} is up to date", updater::CURRENT_APP_VERSION),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        shell.app_update = AppUpdateState::Error(err.to_string());
+                        if manual {
+                            shell.push_auto_toast(
+                                format!("App update check failed: {err}"),
+                                ToastKind::Warning,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn install_app_update(&mut self, cx: &mut Context<Self>) {
+        let info = match &self.app_update {
+            AppUpdateState::Available(info) => info.clone(),
+            _ => return,
+        };
+        let (tx, rx) = async_channel::bounded::<(u64, Option<u64>)>(32);
+        self.app_update = AppUpdateState::Downloading {
+            downloaded_bytes: 0,
+            total_bytes: Some(info.size_bytes).filter(|&s| s > 0),
+        };
+        cx.notify();
+
+        cx.spawn(async move |weak_shell, cx| {
+            while let Ok((downloaded, total)) = rx.recv().await {
+                let res = weak_shell.update(cx, |shell, cx| {
+                    if matches!(shell.app_update, AppUpdateState::Downloading { .. }) {
+                        shell.app_update = AppUpdateState::Downloading {
+                            downloaded_bytes: downloaded,
+                            total_bytes: total,
+                        };
+                        cx.notify();
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let ver = info.version.clone();
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move {
+                updater::download_and_stage_app_update(&info, move |dl, tot| {
+                    let _ = tx.try_send((dl, tot));
+                })
+                .await
+            },
+            move |shell, result, cx| {
+                match result {
+                    Ok(path) => {
+                        shell.app_update = AppUpdateState::ReadyToRestart(path);
+                        shell.push_auto_toast(
+                            format!("MediaHub v{ver} ready — click Restart to apply"),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        shell.app_update = AppUpdateState::Error(err.to_string());
+                        shell.push_auto_toast(
+                            format!("App update failed: {err}"),
+                            ToastKind::Warning,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn restart_after_update(&mut self, cx: &mut Context<Self>) {
+        if let AppUpdateState::ReadyToRestart(ref exe_path) = self.app_update {
+            let _ = std::process::Command::new(exe_path).spawn();
+            cx.quit();
+        }
+    }
+
+    pub fn run_startup_auto_updates(&mut self, cx: &mut Context<Self>) {
+        let settings = self.settings.read(cx).settings.clone();
+        if !settings.auto_check_updates {
+            return;
+        }
+        let auto_update_tools = settings.auto_update_tools;
+        let yt = YouTubeGlobal::global(cx);
+
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let (app_res, versions, engine, ffmpeg) = tokio::join!(
+                    updater::check_latest_app_release(),
+                    core_youtube::check_latest_youtube_tool_versions(),
+                    yt.engine_status(),
+                    core_downloader::inspect_ffmpeg_status(),
+                );
+                (app_res, versions, engine, ffmpeg)
+            },
+            move |shell, (app_res, versions, engine, ffmpeg), cx| {
+                shell.engine_status = engine;
+                shell.ffmpeg_status = ffmpeg;
+                shell.latest_tool_versions = versions;
+
+                if let Ok(Some(info)) = app_res {
+                    let ver = info.version.clone();
+                    shell.app_update = AppUpdateState::Available(info);
+                    shell.push_auto_toast(
+                        format!("Update available: MediaHub v{ver} — open Settings"),
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+
+                let outdated = shell.outdated_tool_count();
+                if outdated > 0 {
+                    if auto_update_tools && !shell.any_tool_busy() {
+                        shell.push_auto_toast(
+                            format!("Auto-updating {outdated} media engine(s)..."),
+                            ToastKind::Info,
+                            cx,
+                        );
+                        shell.install_missing_or_update_all_tools(cx);
+                    } else {
+                        shell.push_auto_toast(
+                            format!("{outdated} engine update(s) available (yt-dlp/Deno/BotGuard)"),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                }
                 cx.notify();
             },
         );

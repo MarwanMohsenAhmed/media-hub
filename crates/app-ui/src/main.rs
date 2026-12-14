@@ -9,6 +9,7 @@ mod state;
 mod theme;
 mod thumbnails;
 mod ui;
+mod updater;
 
 use std::sync::Arc;
 
@@ -109,6 +110,7 @@ impl AppServices {
 }
 
 fn main() {
+    updater::cleanup_old_binary();
     if let Some(exit_code) = cli::try_run_from_args() {
         std::process::exit(exit_code);
     }

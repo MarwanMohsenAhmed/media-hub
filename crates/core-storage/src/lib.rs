@@ -616,6 +616,8 @@ mod tests {
             clipboard_monitor: false,
             auto_mux_ffmpeg: false,
             enable_ytdlp_fallback: false,
+            auto_check_updates: false,
+            auto_update_tools: false,
         };
         storage.save_settings(&updated).await.unwrap();
 

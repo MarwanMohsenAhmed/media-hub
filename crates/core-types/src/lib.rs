@@ -264,6 +264,10 @@ pub struct AppSettings {
     pub auto_mux_ffmpeg: bool,
     #[serde(default = "default_true")]
     pub enable_ytdlp_fallback: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub auto_update_tools: bool,
 }
 
 fn default_true() -> bool {
@@ -291,6 +295,8 @@ impl Default for AppSettings {
             clipboard_monitor: true,
             auto_mux_ffmpeg: true,
             enable_ytdlp_fallback: true,
+            auto_check_updates: true,
+            auto_update_tools: true,
         }
     }
 }

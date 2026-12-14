@@ -36,6 +36,7 @@ smallvec.workspace = true
 tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
+zip.workspace = true
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 wry.workspace = true

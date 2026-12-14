@@ -465,32 +465,79 @@ impl AppShell {
                                 .child("Folder"),
                         ),
                 )
-                .child(
+                .child({
+                    let update_pill = match &self.app_update {
+                        crate::updater::AppUpdateState::Available(info) => {
+                            Some((format!("Update v{}", info.version), false))
+                        }
+                        crate::updater::AppUpdateState::ReadyToRestart(_) => {
+                            Some(("Restart to Update".to_string(), true))
+                        }
+                        _ => {
+                            let n = self.outdated_tool_count();
+                            (n > 0).then(|| (format!("{n} engine update(s)"), false))
+                        }
+                    };
+
                     div()
-                        .id("btn-status-tokio-pill")
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .hover(|s| s.bg(theme.card_bg))
-                        .cursor_pointer()
-                        .text_size(px(TEXT_XS))
-                        .text_color(theme.text_secondary)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.trigger_tokio_smoke_test(cx)),
-                        )
+                        .gap(px(SP_SM))
+                        .when_some(update_pill, |el, (label, is_restart)| {
+                            el.child(
+                                div()
+                                    .id("btn-status-update-pill")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(theme.accent)
+                                    .hover(|s| s.bg(theme.accent_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(TEXT_XS))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_text)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if is_restart {
+                                            this.restart_after_update(cx);
+                                        } else {
+                                            this.nav.update(cx, |nav, cx| {
+                                                nav.navigate(AppRoute::Settings, cx);
+                                            });
+                                        }
+                                    }))
+                                    .child(label),
+                            )
+                        })
                         .child(
                             div()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .rounded(px(999.0))
-                                .bg(theme.status_active),
+                                .id("btn-status-tokio-pill")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(theme.card_bg))
+                                .cursor_pointer()
+                                .text_size(px(TEXT_XS))
+                                .text_color(theme.text_secondary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.trigger_tokio_smoke_test(cx)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded(px(999.0))
+                                        .bg(theme.status_active),
+                                )
+                                .child(bridge_status),
                         )
-                        .child(bridge_status),
-                )
+                })
                 .into_any_element()
         }
     }

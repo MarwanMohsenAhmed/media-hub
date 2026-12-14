@@ -19,6 +19,7 @@ use crate::theme::{
 };
 use crate::ui::icons::{Icon, svg_icon};
 use crate::ui::shell::AppShell;
+use crate::updater::{AppUpdateState, CURRENT_APP_VERSION};
 
 const FILENAME_TEMPLATES: &[&str] = &[
     "{title} [{quality}].{ext}",
@@ -80,7 +81,8 @@ pub fn render_settings_view(
                     .flex_1()
                     .min_w_0()
                     .gap(px(SP_LG))
-                    .child(appearance_section(&settings, is_narrow, theme, cx))
+                    .child(app_updates_section(shell, &settings, is_narrow, theme, cx))
+            .child(appearance_section(&settings, is_narrow, theme, cx))
                     .child(performance_section(&settings, is_narrow, theme, cx))
                     .child(storage_section(
                         db_path,
@@ -99,6 +101,7 @@ pub fn render_settings_view(
                     .flex_1()
                     .min_w_0()
                     .gap(px(SP_LG))
+                    .child(app_updates_section(shell, &settings, is_narrow, theme, cx))
                     .child(downloads_section(shell, &settings, is_narrow, theme, cx))
                     .child(engine_section(shell, &settings, is_narrow, theme, cx)),
             )
@@ -110,6 +113,7 @@ pub fn render_settings_view(
             .w_full()
             .min_w_0()
             .gap(px(SP_LG))
+            .child(app_updates_section(shell, &settings, is_narrow, theme, cx))
             .child(appearance_section(&settings, is_narrow, theme, cx))
             .child(downloads_section(shell, &settings, is_narrow, theme, cx))
             .child(performance_section(&settings, is_narrow, theme, cx))
@@ -523,6 +527,170 @@ fn performance_section(
                                     s.max_threads_per_download.saturating_add(1).clamp(1, 16);
                             },
                             "Settings saved",
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element(),
+            ),
+        ],
+    )
+    .into_any_element()
+}
+
+fn app_updates_section(
+    shell: &AppShell,
+    settings: &AppSettings,
+    is_narrow: bool,
+    theme: Theme,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    let (status_desc, btn_label, is_primary, is_busy) = match &shell.app_update {
+        AppUpdateState::Idle => (
+            format!("Current version v{CURRENT_APP_VERSION}"),
+            "Check for Updates".to_string(),
+            false,
+            false,
+        ),
+        AppUpdateState::Checking => (
+            "Checking GitHub Releases...".to_string(),
+            "Checking...".to_string(),
+            false,
+            true,
+        ),
+        AppUpdateState::UpToDate => (
+            format!("Up to date (v{CURRENT_APP_VERSION})"),
+            "Check Again".to_string(),
+            false,
+            false,
+        ),
+        AppUpdateState::Available(info) => (
+            format!("Update available: v{} ({})", info.version, info.asset_name),
+            format!("Update to v{}", info.version),
+            true,
+            false,
+        ),
+        AppUpdateState::Downloading {
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let pct = total_bytes
+                .filter(|&t| t > 0)
+                .map(|t| format!("{}%", ((*downloaded_bytes as f64 / t as f64) * 100.0).round() as u32))
+                .unwrap_or_else(|| format!("{} KB", downloaded_bytes / 1024));
+            (
+                format!("Downloading app update ({pct})..."),
+                "Downloading...".to_string(),
+                true,
+                true,
+            )
+        }
+        AppUpdateState::ReadyToRestart(_) => (
+            "Update downloaded and staged!".to_string(),
+            "Restart & Apply".to_string(),
+            true,
+            false,
+        ),
+        AppUpdateState::Error(err) => (
+            format!("Update check error: {err}"),
+            "Retry Check".to_string(),
+            false,
+            false,
+        ),
+    };
+
+    let mode = match &shell.app_update {
+        AppUpdateState::Available(_) => 1,
+        AppUpdateState::ReadyToRestart(_) => 2,
+        _ => 0,
+    };
+
+    section_card(
+        Icon::Refresh,
+        "App Updates & Auto-Update",
+        theme,
+        vec![
+            setting_row(
+                "MediaHub Desktop",
+                &status_desc,
+                is_narrow,
+                theme,
+                div()
+                    .id("btn-app-update-action")
+                    .h(px(32.0))
+                    .px(px(14.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(if is_primary {
+                        theme.accent
+                    } else {
+                        theme.surface_bg
+                    })
+                    .border_1()
+                    .border_color(if is_primary {
+                        theme.accent
+                    } else {
+                        theme.border
+                    })
+                    .hover(move |s| {
+                        s.bg(if is_primary {
+                            theme.accent_hover
+                        } else {
+                            theme.card_hover_bg
+                        })
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(TEXT_XS))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if is_primary {
+                        theme.accent_text
+                    } else {
+                        theme.text_primary
+                    })
+                    .when(!is_busy, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| match mode {
+                            1 => this.install_app_update(cx),
+                            2 => this.restart_after_update(cx),
+                            _ => this.check_app_update(true, cx),
+                        }))
+                    })
+                    .child(btn_label)
+                    .into_any_element(),
+            ),
+            setting_row(
+                "Auto-Check Updates on Startup",
+                "Check GitHub Releases, yt-dlp, FFmpeg, Deno & BotGuard automatically on launch.",
+                is_narrow,
+                theme,
+                toggle_switch(
+                    "set-auto-check-updates",
+                    settings.auto_check_updates,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.mutate_and_save_settings(
+                            |s| s.auto_check_updates = !s.auto_check_updates,
+                            "Update preference saved",
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element(),
+            ),
+            setting_row(
+                "Auto-Update Media Engines",
+                "Automatically update yt-dlp, Deno & BotGuard in the background when newer versions exist.",
+                is_narrow,
+                theme,
+                toggle_switch(
+                    "set-auto-update-tools",
+                    settings.auto_update_tools,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.mutate_and_save_settings(
+                            |s| s.auto_update_tools = !s.auto_update_tools,
+                            "Engine auto-update preference saved",
                             cx,
                         );
                     }),
