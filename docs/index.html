@@ -198,7 +198,7 @@
         <a href="#features">Features</a>
         <a href="#quickstart">Quick Start</a>
         <a href="https://github.com/MarwanMohsenAhmed/media-hub" target="_blank" rel="noopener">GitHub</a>
-        <a class="nav-cta" href="https://github.com/MarwanMohsenAhmed/media-hub/releases/download/v0.6.0-beta.1/media-hub-v0.6.0-beta.1-windows-x64.zip">Download Beta</a>
+        <a id="nav-download" class="nav-cta" href="https://github.com/MarwanMohsenAhmed/media-hub/releases/latest">Download Installer</a>
       </nav>
     </div>
   </header>
@@ -207,24 +207,27 @@
     <section class="hero">
       <div class="pill">
         <span class="pill-dot"></span>
-        <span>v0.6.0-beta.1 &middot; First Public Beta for Windows x64</span>
+        <span id="version-pill">Latest Beta &middot; Windows x64 Installer &amp; Portable</span>
       </div>
       <h1>Browse, Stream &amp; Download Media Without Browser Bloat.</h1>
       <p>
         MediaHub is a native Rust + GPUI desktop app combining a YouTube client, a multi-threaded downloader with FFmpeg auto-muxing, a floating cinema player, and a Universal WebView2 Browser with live stream sniffing.
       </p>
       <div class="hero-actions">
-        <a class="btn btn-primary" href="https://github.com/MarwanMohsenAhmed/media-hub/releases/download/v0.6.0-beta.1/media-hub-v0.6.0-beta.1-windows-x64.zip">
-          Download Windows Beta (.zip)
+        <a id="btn-installer" class="btn btn-primary" href="https://github.com/MarwanMohsenAhmed/media-hub/releases/latest">
+          Download Windows Installer (.exe)
         </a>
-        <a class="btn btn-secondary" href="https://github.com/MarwanMohsenAhmed/media-hub/releases/tag/v0.6.0-beta.1" target="_blank" rel="noopener">
+        <a id="btn-portable" class="btn btn-secondary" href="https://github.com/MarwanMohsenAhmed/media-hub/releases/latest">
+          Portable (.zip)
+        </a>
+        <a id="btn-notes" class="btn btn-secondary" href="https://github.com/MarwanMohsenAhmed/media-hub/releases" target="_blank" rel="noopener">
           Release Notes
         </a>
         <a class="btn btn-secondary" href="https://github.com/MarwanMohsenAhmed/media-hub" target="_blank" rel="noopener">
           Source Code
         </a>
       </div>
-      <div class="meta-note">Portable Windows 10/11 x64 binary &middot; Built in Rust &middot; SQLite-backed library</div>
+      <div class="meta-note">Windows 10/11 x64 Installer &amp; Portable &middot; Built in Rust &middot; SQLite-backed library</div>
     </section>
 
     <section id="features" class="section">
@@ -271,9 +274,9 @@
         <div class="panel">
           <h3>Windows Desktop Setup</h3>
           <ol class="steps">
-            <li><span class="step-num">1</span><span>Download <strong>media-hub-v0.6.0-beta.1-windows-x64.zip</strong> and extract <code>media-hub.exe</code> to any folder.</span></li>
-            <li><span class="step-num">2</span><span>Launch <code>media-hub.exe</code> (Edge WebView2 Runtime is built into Windows 10/11).</span></li>
-            <li><span class="step-num">3</span><span>Open <strong>Settings &rarr; System Doctor</strong> to auto-install or verify <code>yt-dlp</code>, <code>FFmpeg</code>, and <code>Deno</code>.</span></li>
+            <li><span class="step-num">1</span><span>Run the <strong>Windows Installer (.exe)</strong> (or extract the portable <code>.zip</code>).</span></li>
+            <li><span class="step-num">2</span><span>Launch <strong>MediaHub</strong> and follow the Welcome Tour to check &amp; install <code>yt-dlp</code>, <code>FFmpeg</code>, and <code>Deno</code>.</span></li>
+            <li><span class="step-num">3</span><span>Paste any YouTube, TikTok, or Instagram link — or browse directly in the built-in <strong>Universal Browser</strong>.</span></li>
           </ol>
         </div>
         <div class="panel">
@@ -297,5 +300,48 @@ media-hub.exe navigate downloads</pre>
       MediaHub Beta &middot; Open Source on <a href="https://github.com/MarwanMohsenAhmed/media-hub" target="_blank" rel="noopener">GitHub</a> &middot; <a href="https://github.com/MarwanMohsenAhmed/media-hub/issues" target="_blank" rel="noopener">Report an Issue</a>
     </div>
   </footer>
+  <script>
+    (async () => {
+      try {
+        const res = await fetch('https://api.github.com/repos/MarwanMohsenAhmed/media-hub/releases?per_page=1');
+        if (!res.ok) return;
+        const releases = await res.json();
+        const latest = releases && releases[0];
+        if (!latest) return;
+
+        const assets = latest.assets || [];
+        const installer = assets.find(a => /setup.*\.exe$/i.test(a.name)) || assets.find(a => /\.exe$/i.test(a.name));
+        const portable = assets.find(a => /\.zip$/i.test(a.name));
+
+        const pill = document.getElementById('version-pill');
+        if (pill && latest.tag_name) {
+          pill.textContent = `${latest.tag_name} · Windows x64 Installer & Portable`;
+        }
+        const navDl = document.getElementById('nav-download');
+        const btnInst = document.getElementById('btn-installer');
+        const btnPort = document.getElementById('btn-portable');
+        const btnNotes = document.getElementById('btn-notes');
+
+        if (installer) {
+          if (btnInst) btnInst.href = installer.browser_download_url;
+          if (navDl) navDl.href = installer.browser_download_url;
+        } else if (portable) {
+          if (btnInst) {
+            btnInst.href = portable.browser_download_url;
+            btnInst.textContent = 'Download Windows (.zip)';
+          }
+          if (navDl) navDl.href = portable.browser_download_url;
+        }
+        if (portable && btnPort) {
+          btnPort.href = portable.browser_download_url;
+        } else if (!portable && btnPort) {
+          btnPort.style.display = 'none';
+        }
+        if (btnNotes && latest.html_url) {
+          btnNotes.href = latest.html_url;
+        }
+      } catch (_) {}
+    })();
+  </script>
 </body>
 </html>
