@@ -17,3 +17,9 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# mh-router and thiserror are pinned ahead of the phases that consume
+# them (apps compose engines; later engines use thiserror). Drop this
+# allow once every pin has a consumer.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
