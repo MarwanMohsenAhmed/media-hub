@@ -30,9 +30,7 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
-# Engine pins are consumed by apps in later phases, and mh-storage
-# declares sqlx/serde_json/thiserror ahead of its database logic.
-# Drop these allows once every pin and dependency has a consumer.
+# Engine pins are consumed by apps in later phases. Drop this
+# allow once every pin has a real consumer.
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"
-unused_dependencies = "allow"
