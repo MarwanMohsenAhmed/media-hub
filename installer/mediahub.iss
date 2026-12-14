@@ -1,16 +1,21 @@
 ; MediaHub Windows x64 Installer Script (Inno Setup 6)
 ; Compile with: "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\mediahub.iss
 
+#ifndef MyAppVersion
+  #define MyAppVersion "0.6.0-beta.1"
+#endif
+
 [Setup]
 AppName=MediaHub
-AppVersion=0.6.0-beta.1
+AppVersion={#MyAppVersion}
 AppPublisher=MediaHub
 AppPublisherURL=https://marwanmohsenahmed.github.io/media-hub/
 DefaultDirName={localappdata}\Programs\MediaHub
 DefaultGroupName=MediaHub
 UninstallDisplayIcon={app}\media-hub.exe
+SetupIconFile=..\crates\app-ui\assets\mediahub.ico
 OutputDir=..\target\release-pkg
-OutputBaseFilename=MediaHub-Setup-v0.6.0-beta.1-windows-x64
+OutputBaseFilename=MediaHub-Setup-v{#MyAppVersion}-windows-x64
 Compression=lzma2/ultra64
 SolidCompression=yes
 PrivilegesRequired=lowest
