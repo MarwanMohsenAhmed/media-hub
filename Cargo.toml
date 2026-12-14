@@ -26,6 +26,10 @@ mh-youtube = { path = "engines/mh-youtube" }
 # visitor data; both are fixed upstream but unreleased. Return to
 # a version pin once a fixed release is published.
 rustypipe = { git = "https://codeberg.org/ThetaDev/rustypipe", rev = "c93bafd8416843fc68251f9ce8830a89504c185e", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+# Maintained rustypipe fork with the same API, used as the
+# fallback backend inside mh-youtube. Pinned to a git revision
+# for reproducible builds.
+oxipipe = { git = "https://github.com/oxistream/oxipipe", rev = "fa60bebe505c02275dafcd4dfa08f5d2692a6f69", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,9 +1,17 @@
 //! MediaHub YouTube engine: fast browsing, home feeds, search,
-//! video metadata, channels, and playlists via `rustypipe`
-//! (InnerTube).
+//! video metadata, channels, and playlists via InnerTube.
 //!
 //! Standalone by design: this crate must never depend on any other
 //! workspace crate. Only apps may compose engines together.
+//!
+//! Two interchangeable backends live behind one API: `rustypipe`
+//! (primary) and `oxipipe`, a maintained rustypipe fork with the
+//! same API (fallback). Every operation tries the primary first
+//! and retries once on the fallback when the primary fails, so an
+//! upstream breakage in one library does not take browsing down.
+//! Either backend can be made primary via
+//! [`YouTubeEngine::new_with_primary`], which is how oxipipe can
+//! become the default later without changing callers.
 //!
 //! Browsing only: no `yt-dlp`, no `ffmpeg`, no stream-URL probing.
 //! Downloading lives in the downloader engine. Metadata, search,
@@ -27,15 +35,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
-use rustypipe::client::{RustyPipe, RustyPipeQuery};
-use rustypipe::model::{self as rp, richtext::ToPlaintext};
-use rustypipe::param::search_filter::{ItemType, SearchFilter as RpSearchFilter, UploadDate};
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 
 /// Visitor data used until a fresh one is fetched. Prevents an
-/// upstream `unwrap()` panic in rustypipe 0.11.4 when
-/// `music.youtube.com` is unreachable.
+/// upstream `unwrap()` panic when `music.youtube.com` is
+/// unreachable.
 const FALLBACK_VISITOR_DATA: &str = "CgthZVRCd1dkbTlRWSj3v_miBg==";
 
 const FEED_CACHE_TTL: Duration = Duration::from_secs(3 * 60);
@@ -72,15 +77,23 @@ impl Default for YouTubeConfig {
     }
 }
 
+/// Which InnerTube library serves requests first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    /// ThetaDev's rustypipe (upstream git revision).
+    RustyPipe,
+    /// Oxistream's oxipipe, a maintained rustypipe fork.
+    OxiPipe,
+}
+
 type FeedKey = (FeedCategory, String, String);
 type FeedCache = HashMap<FeedKey, (Instant, Paged<VideoCard>)>;
 type VideoCache = HashMap<String, (Instant, VideoInfo)>;
 
-/// Async YouTube browsing engine. Cheap to clone: clones share the
-/// client, configuration, visitor data, and caches.
+/// State shared by both backends: configuration, visitor data,
+/// HTTP client, and caches, so switching backends loses nothing.
 #[derive(Clone)]
-pub struct YouTubeEngine {
-    rp: RustyPipe,
+struct Shared {
     config: Arc<RwLock<YouTubeConfig>>,
     visitor_data: Arc<RwLock<Option<String>>>,
     http: reqwest::Client,
@@ -88,27 +101,507 @@ pub struct YouTubeEngine {
     video_cache: Arc<Mutex<VideoCache>>,
 }
 
+impl Shared {
+    async fn locale(&self) -> (String, String) {
+        let config = self.config.read().await;
+        (config.country.clone(), config.language.clone())
+    }
+
+    /// Best visitor data we have: a fresh one fetched lazily from
+    /// youtube.com, or the fallback constant when offline/blocked.
+    async fn visitor_data(&self) -> String {
+        if let Some(cached) = self.visitor_data.read().await.clone() {
+            return cached;
+        }
+        let fetched = async {
+            let response = self
+                .http
+                .get("https://www.youtube.com/")
+                .send()
+                .await
+                .ok()?;
+            let html = response.text().await.ok()?;
+            extract_visitor_data_from_html(&html)
+        }
+        .await;
+        let value = fetched.unwrap_or_else(|| FALLBACK_VISITOR_DATA.to_string());
+        *self.visitor_data.write().await = Some(value.clone());
+        value
+    }
+}
+
+/// One InnerTube backend. Generated for both libraries from a
+/// single definition so behavior cannot drift between primary and
+/// fallback.
+macro_rules! define_backend {
+    ($name:ident, $krate:ident, $mapmod:ident) => {
+        #[derive(Clone)]
+        struct $name {
+            client: $krate::client::RustyPipe,
+            shared: Shared,
+        }
+
+        impl $name {
+            async fn query(&self) -> $krate::client::RustyPipeQuery {
+                let (country, language) = self.shared.locale().await;
+                self.client
+                    .query()
+                    .country(map::$mapmod::parse_country(&country))
+                    .lang(map::$mapmod::parse_language(&language))
+                    .visitor_data(self.shared.visitor_data().await)
+            }
+
+            /// Home feed for a category, cached in memory for 3 minutes
+            /// per (category, country, language) unless `force_refresh`.
+            async fn fetch_feed(
+                &self,
+                category: FeedCategory,
+                force_refresh: bool,
+            ) -> Result<Paged<VideoCard>, YouTubeError> {
+                let (country, language) = {
+                    let config = self.shared.config.read().await;
+                    (config.country.clone(), config.language.clone())
+                };
+                let key: FeedKey = (category, country, language);
+                if !force_refresh
+                    && let Some((fetched_at, page)) = self.shared.feed_cache.lock().await.get(&key)
+                    && fetched_at.elapsed() < FEED_CACHE_TTL
+                {
+                    return Ok(page.clone());
+                }
+
+                let query = self.query().await;
+                let week_videos = $krate::param::search_filter::SearchFilter::new()
+                    .item_type($krate::param::search_filter::ItemType::Video)
+                    .date($krate::param::search_filter::UploadDate::Week);
+                let page = match category {
+                    FeedCategory::Trending => {
+                        // Trending page plus a fresh popular search, merged
+                        // and deduplicated; either source alone is enough.
+                        let (trending, popular) = tokio::join!(
+                            run_panic_safe(query.trending()),
+                            run_panic_safe(query.search_filter::<$krate::model::VideoItem, _>(
+                                "popular new videos",
+                                &week_videos,
+                            ),),
+                        );
+                        let mut videos: Vec<VideoCard> = Vec::new();
+                        let mut next_cursor = None;
+                        let mut first_error: Option<YouTubeError> = None;
+                        match trending {
+                            Ok(items) => {
+                                videos.extend(items.into_iter().map(map::$mapmod::map_video));
+                            }
+                            Err(error) => first_error = Some(error),
+                        }
+                        match popular {
+                            Ok(result) => {
+                                next_cursor = map::$mapmod::to_cursor(&result.items);
+                                videos.extend(
+                                    result.items.items.into_iter().map(map::$mapmod::map_video),
+                                );
+                            }
+                            Err(error) => {
+                                if first_error.is_none() {
+                                    first_error = Some(error);
+                                }
+                            }
+                        }
+                        if videos.is_empty()
+                            && let Some(error) = first_error
+                        {
+                            return Err(error);
+                        }
+                        Paged {
+                            items: map::$mapmod::dedup_videos(videos),
+                            next_cursor,
+                        }
+                    }
+                    other => {
+                        let result =
+                            run_panic_safe(query.search_filter::<$krate::model::VideoItem, _>(
+                                category_query(other),
+                                &week_videos,
+                            ))
+                            .await?;
+                        Paged {
+                            next_cursor: map::$mapmod::to_cursor(&result.items),
+                            items: map::$mapmod::dedup_videos(
+                                result.items.items.into_iter().map(map::$mapmod::map_video),
+                            ),
+                        }
+                    }
+                };
+
+                self.shared
+                    .feed_cache
+                    .lock()
+                    .await
+                    .insert(key, (Instant::now(), page.clone()));
+                Ok(page)
+            }
+
+            /// Fetch the next page of videos for a cursor.
+            async fn fetch_more_videos(
+                &self,
+                cursor: &PageCursor,
+            ) -> Result<Paged<VideoCard>, YouTubeError> {
+                let query = self.query().await;
+                let paginator = run_panic_safe(query.continuation::<$krate::model::VideoItem, _>(
+                    &cursor.ctoken,
+                    map::$mapmod::from_cursor_endpoint(cursor.endpoint),
+                    cursor.visitor_data.as_deref(),
+                ))
+                .await?;
+                Ok(Paged {
+                    next_cursor: map::$mapmod::to_cursor(&paginator),
+                    items: map::$mapmod::dedup_videos(
+                        paginator.items.into_iter().map(map::$mapmod::map_video),
+                    ),
+                })
+            }
+
+            /// Search YouTube. A blank query returns an empty page without
+            /// touching the network.
+            async fn search(
+                &self,
+                query_text: &str,
+                filter: SearchFilter,
+            ) -> Result<Paged<SearchItem>, YouTubeError> {
+                let query_text = query_text.trim();
+                if query_text.is_empty() {
+                    return Ok(Paged::empty());
+                }
+                let query = self.query().await;
+                match filter {
+                    SearchFilter::All => {
+                        let result = run_panic_safe(
+                            query.search::<$krate::model::YouTubeItem, _>(query_text),
+                        )
+                        .await?;
+                        Ok(Paged {
+                            next_cursor: map::$mapmod::to_cursor(&result.items),
+                            items: result
+                                .items
+                                .items
+                                .into_iter()
+                                .map(map::$mapmod::map_search_item)
+                                .collect(),
+                        })
+                    }
+                    SearchFilter::Videos => {
+                        let filter = $krate::param::search_filter::SearchFilter::new()
+                            .item_type($krate::param::search_filter::ItemType::Video);
+                        let result = run_panic_safe(
+                            query.search_filter::<$krate::model::VideoItem, _>(query_text, &filter),
+                        )
+                        .await?;
+                        Ok(Paged {
+                            next_cursor: map::$mapmod::to_cursor(&result.items),
+                            items: result
+                                .items
+                                .items
+                                .into_iter()
+                                .map(|video| SearchItem::Video(map::$mapmod::map_video(video)))
+                                .collect(),
+                        })
+                    }
+                    SearchFilter::Channels => {
+                        let filter = $krate::param::search_filter::SearchFilter::new()
+                            .item_type($krate::param::search_filter::ItemType::Channel);
+                        let result =
+                            run_panic_safe(query.search_filter::<$krate::model::ChannelItem, _>(
+                                query_text, &filter,
+                            ))
+                            .await?;
+                        Ok(Paged {
+                            next_cursor: map::$mapmod::to_cursor(&result.items),
+                            items: result
+                                .items
+                                .items
+                                .into_iter()
+                                .map(|channel| {
+                                    map::$mapmod::map_search_item(
+                                        $krate::model::YouTubeItem::Channel(channel),
+                                    )
+                                })
+                                .collect(),
+                        })
+                    }
+                    SearchFilter::Playlists => {
+                        let filter = $krate::param::search_filter::SearchFilter::new()
+                            .item_type($krate::param::search_filter::ItemType::Playlist);
+                        let result =
+                            run_panic_safe(query.search_filter::<$krate::model::PlaylistItem, _>(
+                                query_text, &filter,
+                            ))
+                            .await?;
+                        Ok(Paged {
+                            next_cursor: map::$mapmod::to_cursor(&result.items),
+                            items: result
+                                .items
+                                .items
+                                .into_iter()
+                                .map(|playlist| {
+                                    map::$mapmod::map_search_item(
+                                        $krate::model::YouTubeItem::Playlist(playlist),
+                                    )
+                                })
+                                .collect(),
+                        })
+                    }
+                }
+            }
+
+            /// Video page data, cached in memory for 5 minutes. Uses
+            /// `video_details` only: no player or stream probing, so it
+            /// stays instant.
+            async fn get_video_info(&self, video_id: &str) -> Result<VideoInfo, YouTubeError> {
+                let video_id = video_id.trim();
+                if let Some((fetched_at, info)) = self.shared.video_cache.lock().await.get(video_id)
+                    && fetched_at.elapsed() < VIDEO_CACHE_TTL
+                {
+                    return Ok(info.clone());
+                }
+                let query = self.query().await;
+                use $krate::model::richtext::ToPlaintext;
+                let details = run_panic_safe(query.video_details(video_id)).await?;
+                let info = VideoInfo {
+                    card: VideoCard {
+                        watch_url: format!("https://www.youtube.com/watch?v={}", details.id),
+                        thumbnail_url: format!(
+                            "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                            details.id
+                        ),
+                        id: details.id,
+                        title: details.name,
+                        channel_name: details.channel.name,
+                        channel_id: details.channel.id,
+                        duration_secs: 0,
+                        views_text: format!("{} views", format_compact_count(details.view_count)),
+                        published_text: details.publish_date_txt.unwrap_or_default(),
+                    },
+                    description: details.description.to_plaintext(),
+                    likes_text: details
+                        .like_count
+                        .map(|likes| format_compact_count(u64::from(likes))),
+                    subscriber_count_text: details
+                        .channel
+                        .subscriber_count
+                        .map(format_compact_count),
+                    related: map::$mapmod::dedup_videos(
+                        details
+                            .recommended
+                            .items
+                            .into_iter()
+                            .map(map::$mapmod::map_video),
+                    ),
+                };
+                self.shared
+                    .video_cache
+                    .lock()
+                    .await
+                    .insert(video_id.to_string(), (Instant::now(), info.clone()));
+                Ok(info)
+            }
+
+            /// Channel page by channel ID or `@handle`, with a cursor for
+            /// more videos.
+            async fn get_channel(
+                &self,
+                channel_id_or_handle: &str,
+            ) -> Result<(ChannelInfo, Option<PageCursor>), YouTubeError> {
+                let raw = channel_id_or_handle.trim();
+                let query = self.query().await;
+                let channel_id = if raw.starts_with('@') {
+                    // RustyPipeQuery is not Copy; clone it for the resolve
+                    // call so the original stays usable.
+                    let target = run_panic_safe(
+                        query
+                            .clone()
+                            .resolve_string(format!("https://www.youtube.com/{raw}"), true),
+                    )
+                    .await?;
+                    match target {
+                        $krate::model::UrlTarget::Channel { id } => id,
+                        other => {
+                            return Err(YouTubeError::Request(format!(
+                                "{raw} did not resolve to a channel: {other}"
+                            )));
+                        }
+                    }
+                } else {
+                    raw.to_string()
+                };
+                let channel = run_panic_safe(query.channel_videos(&channel_id)).await?;
+                let cursor = map::$mapmod::to_cursor(&channel.content);
+                let banner_url = map::$mapmod::best_thumbnail_url(&channel.banner);
+                let info = ChannelInfo {
+                    channel_id: channel.id,
+                    name: channel.name,
+                    avatar_url: map::$mapmod::best_thumbnail_url(&channel.avatar),
+                    banner_url: (!banner_url.is_empty()).then_some(banner_url),
+                    subscriber_count: channel.subscriber_count.map(format_compact_count),
+                    description: channel.description,
+                    videos: map::$mapmod::dedup_videos(
+                        channel
+                            .content
+                            .items
+                            .into_iter()
+                            .map(map::$mapmod::map_video),
+                    ),
+                };
+                Ok((info, cursor))
+            }
+
+            /// Playlist page by playlist ID, with a cursor for more videos.
+            async fn get_playlist(
+                &self,
+                playlist_id: &str,
+            ) -> Result<(PlaylistInfo, Option<PageCursor>), YouTubeError> {
+                let query = self.query().await;
+                let playlist = run_panic_safe(query.playlist(playlist_id.trim())).await?;
+                let cursor = map::$mapmod::to_cursor(&playlist.videos);
+                let info = PlaylistInfo {
+                    playlist_id: playlist.id,
+                    title: playlist.name,
+                    channel_name: playlist
+                        .channel
+                        .map(|channel| channel.name)
+                        .unwrap_or_default(),
+                    video_count: Some(playlist.video_count),
+                    videos: playlist
+                        .videos
+                        .items
+                        .into_iter()
+                        .map(map::$mapmod::map_video)
+                        .collect(),
+                };
+                Ok((info, cursor))
+            }
+        }
+    };
+}
+
+define_backend!(RustyBackend, rustypipe, primary);
+define_backend!(OxiBackend, oxipipe, oxi);
+
+/// A backend instance, whichever library it wraps.
+#[derive(Clone)]
+enum Backend {
+    Rusty(RustyBackend),
+    Oxi(OxiBackend),
+}
+
+macro_rules! dispatch {
+    ($($method:ident($($arg:ident: $ty:ty),*) -> $ret:ty);* $(;)?) => {
+        impl Backend {
+            $(
+                async fn $method(&self, $($arg: $ty),*) -> $ret {
+                    match self {
+                        Backend::Rusty(backend) => backend.$method($($arg),*).await,
+                        Backend::Oxi(backend) => backend.$method($($arg),*).await,
+                    }
+                }
+            )*
+        }
+    };
+}
+
+dispatch! {
+    fetch_feed(category: FeedCategory, force_refresh: bool) -> Result<Paged<VideoCard>, YouTubeError>;
+    fetch_more_videos(cursor: &PageCursor) -> Result<Paged<VideoCard>, YouTubeError>;
+    search(query_text: &str, filter: SearchFilter) -> Result<Paged<SearchItem>, YouTubeError>;
+    get_video_info(video_id: &str) -> Result<VideoInfo, YouTubeError>;
+    get_channel(channel_id_or_handle: &str) -> Result<(ChannelInfo, Option<PageCursor>), YouTubeError>;
+    get_playlist(playlist_id: &str) -> Result<(PlaylistInfo, Option<PageCursor>), YouTubeError>
+}
+
+/// Run an operation on the primary backend, retrying once on the
+/// fallback if the primary fails. When both fail, the error names
+/// both failures so diagnosis stays clear.
+async fn with_fallback<T, F1, F2, Fut1, Fut2>(primary: F1, fallback: F2) -> Result<T, YouTubeError>
+where
+    F1: FnOnce() -> Fut1,
+    F2: FnOnce() -> Fut2,
+    Fut1: Future<Output = Result<T, YouTubeError>>,
+    Fut2: Future<Output = Result<T, YouTubeError>>,
+{
+    match primary().await {
+        Ok(value) => Ok(value),
+        Err(primary_error) => match fallback().await {
+            Ok(value) => Ok(value),
+            Err(fallback_error) => Err(YouTubeError::Request(format!(
+                "primary backend failed: {primary_error}; fallback backend failed: {fallback_error}"
+            ))),
+        },
+    }
+}
+
+/// Async YouTube browsing engine with an automatic fallback
+/// backend. Cheap to clone: clones share both clients,
+/// configuration, visitor data, and caches.
+#[derive(Clone)]
+pub struct YouTubeEngine {
+    primary: Backend,
+    fallback: Backend,
+    shared: Shared,
+}
+
 impl YouTubeEngine {
+    /// Engine with rustypipe primary and oxipipe fallback.
     pub fn new(config: YouTubeConfig) -> Result<Self, YouTubeError> {
+        Self::new_with_primary(config, BackendKind::RustyPipe)
+    }
+
+    /// Engine with the chosen backend primary and the other as
+    /// fallback. This is how oxipipe becomes the default later:
+    /// one argument, no caller changes.
+    pub fn new_with_primary(
+        config: YouTubeConfig,
+        primary_kind: BackendKind,
+    ) -> Result<Self, YouTubeError> {
         std::fs::create_dir_all(&config.cache_dir)?;
-        let rp = RustyPipe::builder()
-            .storage_dir(&config.cache_dir)
-            .visitor_data(FALLBACK_VISITOR_DATA)
-            .no_botguard()
-            .build()
-            .map_err(|error| YouTubeError::Init(error.to_string()))?;
+        let oxi_dir = config.cache_dir.join("oxipipe");
+        std::fs::create_dir_all(&oxi_dir)?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
             .user_agent("MediaHub/3.0 (YouTubeEngine)")
             .build()
             .map_err(|error| YouTubeError::Init(error.to_string()))?;
-        Ok(Self {
-            rp,
-            config: Arc::new(RwLock::new(config)),
+        let shared = Shared {
+            config: Arc::new(RwLock::new(config.clone())),
             visitor_data: Arc::new(RwLock::new(None)),
             http,
             feed_cache: Arc::new(Mutex::new(HashMap::new())),
             video_cache: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let rusty = Backend::Rusty(RustyBackend {
+            client: rustypipe::client::RustyPipe::builder()
+                .storage_dir(&config.cache_dir)
+                .visitor_data(FALLBACK_VISITOR_DATA)
+                .no_botguard()
+                .build()
+                .map_err(|error| YouTubeError::Init(error.to_string()))?,
+            shared: shared.clone(),
+        });
+        let oxi = Backend::Oxi(OxiBackend {
+            client: oxipipe::client::RustyPipe::builder()
+                .storage_dir(&oxi_dir)
+                .visitor_data(FALLBACK_VISITOR_DATA)
+                .no_botguard()
+                .build()
+                .map_err(|error| YouTubeError::Init(error.to_string()))?,
+            shared: shared.clone(),
+        });
+        let (primary, fallback) = match primary_kind {
+            BackendKind::RustyPipe => (rusty, oxi),
+            BackendKind::OxiPipe => (oxi, rusty),
+        };
+        Ok(Self {
+            primary,
+            fallback,
+            shared,
         })
     }
 
@@ -116,11 +609,11 @@ impl YouTubeEngine {
     /// refreshes in the new locale.
     pub async fn set_locale(&self, country: impl Into<String>, language: impl Into<String>) {
         {
-            let mut config = self.config.write().await;
+            let mut config = self.shared.config.write().await;
             config.country = country.into();
             config.language = language.into();
         }
-        self.feed_cache.lock().await.clear();
+        self.shared.feed_cache.lock().await.clear();
     }
 
     /// Home feed for a category, cached in memory for 3 minutes
@@ -130,80 +623,11 @@ impl YouTubeEngine {
         category: FeedCategory,
         force_refresh: bool,
     ) -> Result<Paged<VideoCard>, YouTubeError> {
-        let (country, language) = {
-            let config = self.config.read().await;
-            (config.country.clone(), config.language.clone())
-        };
-        let key: FeedKey = (category, country, language);
-        if !force_refresh
-            && let Some((fetched_at, page)) = self.feed_cache.lock().await.get(&key)
-            && fetched_at.elapsed() < FEED_CACHE_TTL
-        {
-            return Ok(page.clone());
-        }
-
-        let query = self.query().await;
-        let week_videos = RpSearchFilter::new()
-            .item_type(ItemType::Video)
-            .date(UploadDate::Week);
-        let page = match category {
-            FeedCategory::Trending => {
-                // Trending page plus a fresh popular search, merged
-                // and deduplicated; either source alone is enough.
-                let (trending, popular) = tokio::join!(
-                    run_panic_safe(query.trending()),
-                    run_panic_safe(
-                        query
-                            .search_filter::<rp::VideoItem, _>("popular new videos", &week_videos,),
-                    ),
-                );
-                let mut videos: Vec<VideoCard> = Vec::new();
-                let mut next_cursor = None;
-                let mut first_error: Option<YouTubeError> = None;
-                match trending {
-                    Ok(items) => {
-                        videos.extend(items.into_iter().map(map::map_video));
-                    }
-                    Err(error) => first_error = Some(error),
-                }
-                match popular {
-                    Ok(result) => {
-                        next_cursor = map::to_cursor(&result.items);
-                        videos.extend(result.items.items.into_iter().map(map::map_video));
-                    }
-                    Err(error) => {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
-                    }
-                }
-                if videos.is_empty()
-                    && let Some(error) = first_error
-                {
-                    return Err(error);
-                }
-                Paged {
-                    items: map::dedup_videos(videos),
-                    next_cursor,
-                }
-            }
-            other => {
-                let result = run_panic_safe(
-                    query.search_filter::<rp::VideoItem, _>(category_query(other), &week_videos),
-                )
-                .await?;
-                Paged {
-                    next_cursor: map::to_cursor(&result.items),
-                    items: map::dedup_videos(result.items.items.into_iter().map(map::map_video)),
-                }
-            }
-        };
-
-        self.feed_cache
-            .lock()
-            .await
-            .insert(key, (Instant::now(), page.clone()));
-        Ok(page)
+        with_fallback(
+            || self.primary.fetch_feed(category, force_refresh),
+            || self.fallback.fetch_feed(category, force_refresh),
+        )
+        .await
     }
 
     /// Fetch the next page of videos for a cursor.
@@ -211,128 +635,39 @@ impl YouTubeEngine {
         &self,
         cursor: &PageCursor,
     ) -> Result<Paged<VideoCard>, YouTubeError> {
-        let query = self.query().await;
-        let paginator = run_panic_safe(query.continuation::<rp::VideoItem, _>(
-            &cursor.ctoken,
-            map::from_cursor_endpoint(cursor.endpoint),
-            cursor.visitor_data.as_deref(),
-        ))
-        .await?;
-        Ok(Paged {
-            next_cursor: map::to_cursor(&paginator),
-            items: map::dedup_videos(paginator.items.into_iter().map(map::map_video)),
-        })
+        with_fallback(
+            || self.primary.fetch_more_videos(cursor),
+            || self.fallback.fetch_more_videos(cursor),
+        )
+        .await
     }
 
     /// Search YouTube. A blank query returns an empty page without
-    /// touching the network.
+    /// touching the network (and without engaging the fallback).
     pub async fn search(
         &self,
         query_text: &str,
         filter: SearchFilter,
     ) -> Result<Paged<SearchItem>, YouTubeError> {
-        let query_text = query_text.trim();
-        if query_text.is_empty() {
+        if query_text.trim().is_empty() {
             return Ok(Paged::empty());
         }
-        let query = self.query().await;
-        match filter {
-            SearchFilter::All => {
-                let result = run_panic_safe(query.search::<rp::YouTubeItem, _>(query_text)).await?;
-                Ok(Paged {
-                    next_cursor: map::to_cursor(&result.items),
-                    items: result
-                        .items
-                        .items
-                        .into_iter()
-                        .map(map::map_search_item)
-                        .collect(),
-                })
-            }
-            SearchFilter::Videos => {
-                let filter = RpSearchFilter::new().item_type(ItemType::Video);
-                let result =
-                    run_panic_safe(query.search_filter::<rp::VideoItem, _>(query_text, &filter))
-                        .await?;
-                Ok(Paged {
-                    next_cursor: map::to_cursor(&result.items),
-                    items: result
-                        .items
-                        .items
-                        .into_iter()
-                        .map(|video| SearchItem::Video(map::map_video(video)))
-                        .collect(),
-                })
-            }
-            SearchFilter::Channels => {
-                let filter = RpSearchFilter::new().item_type(ItemType::Channel);
-                let result =
-                    run_panic_safe(query.search_filter::<rp::ChannelItem, _>(query_text, &filter))
-                        .await?;
-                Ok(Paged {
-                    next_cursor: map::to_cursor(&result.items),
-                    items: result
-                        .items
-                        .items
-                        .into_iter()
-                        .map(|channel| map::map_search_item(rp::YouTubeItem::Channel(channel)))
-                        .collect(),
-                })
-            }
-            SearchFilter::Playlists => {
-                let filter = RpSearchFilter::new().item_type(ItemType::Playlist);
-                let result =
-                    run_panic_safe(query.search_filter::<rp::PlaylistItem, _>(query_text, &filter))
-                        .await?;
-                Ok(Paged {
-                    next_cursor: map::to_cursor(&result.items),
-                    items: result
-                        .items
-                        .items
-                        .into_iter()
-                        .map(|playlist| map::map_search_item(rp::YouTubeItem::Playlist(playlist)))
-                        .collect(),
-                })
-            }
-        }
+        with_fallback(
+            || self.primary.search(query_text, filter),
+            || self.fallback.search(query_text, filter),
+        )
+        .await
     }
 
     /// Video page data, cached in memory for 5 minutes. Uses
     /// `video_details` only: no player or stream probing, so it
     /// stays instant.
     pub async fn get_video_info(&self, video_id: &str) -> Result<VideoInfo, YouTubeError> {
-        let video_id = video_id.trim();
-        if let Some((fetched_at, info)) = self.video_cache.lock().await.get(video_id)
-            && fetched_at.elapsed() < VIDEO_CACHE_TTL
-        {
-            return Ok(info.clone());
-        }
-        let query = self.query().await;
-        let details = run_panic_safe(query.video_details(video_id)).await?;
-        let info = VideoInfo {
-            card: VideoCard {
-                watch_url: format!("https://www.youtube.com/watch?v={}", details.id),
-                thumbnail_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", details.id),
-                id: details.id,
-                title: details.name,
-                channel_name: details.channel.name,
-                channel_id: details.channel.id,
-                duration_secs: 0,
-                views_text: format!("{} views", format_compact_count(details.view_count)),
-                published_text: details.publish_date_txt.unwrap_or_default(),
-            },
-            description: details.description.to_plaintext(),
-            likes_text: details
-                .like_count
-                .map(|likes| format_compact_count(u64::from(likes))),
-            subscriber_count_text: details.channel.subscriber_count.map(format_compact_count),
-            related: map::dedup_videos(details.recommended.items.into_iter().map(map::map_video)),
-        };
-        self.video_cache
-            .lock()
-            .await
-            .insert(video_id.to_string(), (Instant::now(), info.clone()));
-        Ok(info)
+        with_fallback(
+            || self.primary.get_video_info(video_id),
+            || self.fallback.get_video_info(video_id),
+        )
+        .await
     }
 
     /// Channel page by channel ID or `@handle`, with a cursor for
@@ -341,41 +676,11 @@ impl YouTubeEngine {
         &self,
         channel_id_or_handle: &str,
     ) -> Result<(ChannelInfo, Option<PageCursor>), YouTubeError> {
-        let raw = channel_id_or_handle.trim();
-        let query = self.query().await;
-        let channel_id = if raw.starts_with('@') {
-            // RustyPipeQuery is not Copy; clone it for the resolve
-            // call so the original stays usable.
-            let target = run_panic_safe(
-                query
-                    .clone()
-                    .resolve_string(format!("https://www.youtube.com/{raw}"), true),
-            )
-            .await?;
-            match target {
-                rp::UrlTarget::Channel { id } => id,
-                other => {
-                    return Err(YouTubeError::Request(format!(
-                        "{raw} did not resolve to a channel: {other}"
-                    )));
-                }
-            }
-        } else {
-            raw.to_string()
-        };
-        let channel = run_panic_safe(query.channel_videos(&channel_id)).await?;
-        let cursor = map::to_cursor(&channel.content);
-        let banner_url = map::best_thumbnail_url(&channel.banner);
-        let info = ChannelInfo {
-            channel_id: channel.id,
-            name: channel.name,
-            avatar_url: map::best_thumbnail_url(&channel.avatar),
-            banner_url: (!banner_url.is_empty()).then_some(banner_url),
-            subscriber_count: channel.subscriber_count.map(format_compact_count),
-            description: channel.description,
-            videos: map::dedup_videos(channel.content.items.into_iter().map(map::map_video)),
-        };
-        Ok((info, cursor))
+        with_fallback(
+            || self.primary.get_channel(channel_id_or_handle),
+            || self.fallback.get_channel(channel_id_or_handle),
+        )
+        .await
     }
 
     /// Playlist page by playlist ID, with a cursor for more videos.
@@ -383,61 +688,11 @@ impl YouTubeEngine {
         &self,
         playlist_id: &str,
     ) -> Result<(PlaylistInfo, Option<PageCursor>), YouTubeError> {
-        let query = self.query().await;
-        let playlist = run_panic_safe(query.playlist(playlist_id.trim())).await?;
-        let cursor = map::to_cursor(&playlist.videos);
-        let info = PlaylistInfo {
-            playlist_id: playlist.id,
-            title: playlist.name,
-            channel_name: playlist
-                .channel
-                .map(|channel| channel.name)
-                .unwrap_or_default(),
-            video_count: Some(playlist.video_count),
-            videos: playlist
-                .videos
-                .items
-                .into_iter()
-                .map(map::map_video)
-                .collect(),
-        };
-        Ok((info, cursor))
-    }
-
-    /// Build a locale-aware query with the best visitor data we
-    /// have: a fresh one fetched lazily from youtube.com, or the
-    /// fallback constant when offline or blocked.
-    async fn query(&self) -> RustyPipeQuery {
-        let (country, language) = {
-            let config = self.config.read().await;
-            (config.country.clone(), config.language.clone())
-        };
-        self.rp
-            .query()
-            .country(map::parse_country(&country))
-            .lang(map::parse_language(&language))
-            .visitor_data(self.visitor_data().await)
-    }
-
-    async fn visitor_data(&self) -> String {
-        if let Some(cached) = self.visitor_data.read().await.clone() {
-            return cached;
-        }
-        let fetched = self.fetch_visitor_data().await;
-        let value = fetched.unwrap_or_else(|| FALLBACK_VISITOR_DATA.to_string());
-        *self.visitor_data.write().await = Some(value.clone());
-        value
-    }
-
-    async fn fetch_visitor_data(&self) -> Option<String> {
-        let response = self
-            .http
-            .get("https://www.youtube.com/")
-            .send()
-            .await
-            .ok()?;
-        let html = response.text().await.ok()?;
-        extract_visitor_data_from_html(&html)
+        with_fallback(
+            || self.primary.get_playlist(playlist_id),
+            || self.fallback.get_playlist(playlist_id),
+        )
+        .await
     }
 }
 
@@ -593,5 +848,24 @@ mod tests {
         assert!(page.next_cursor.is_none());
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn with_fallback_retries_and_reports_both_errors() {
+        let ok: Result<u32, YouTubeError> = with_fallback(
+            || async { Err(YouTubeError::Request("primary down".into())) },
+            || async { Ok(7) },
+        )
+        .await;
+        assert_eq!(ok.unwrap(), 7);
+
+        let both: Result<u32, YouTubeError> = with_fallback(
+            || async { Err(YouTubeError::Request("primary down".into())) },
+            || async { Err(YouTubeError::PanicRecovered("fallback exploded".into())) },
+        )
+        .await;
+        let message = both.unwrap_err().to_string();
+        assert!(message.contains("primary down"), "{message}");
+        assert!(message.contains("fallback exploded"), "{message}");
     }
 }

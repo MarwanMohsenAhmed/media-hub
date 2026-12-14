@@ -1254,6 +1254,7 @@ name = "mh-youtube"
 version = "3.0.0"
 dependencies = [
  "futures-util",
+ "oxipipe",
  "reqwest",
  "rustypipe",
  "serde",
@@ -1371,6 +1372,34 @@ name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+
+[[package]]
+name = "oxipipe"
+version = "0.11.4"
+source = "git+https://github.com/oxistream/oxipipe?rev=fa60bebe505c02275dafcd4dfa08f5d2692a6f69#fa60bebe505c02275dafcd4dfa08f5d2692a6f69"
+dependencies = [
+ "data-encoding",
+ "fancy-regex",
+ "localzone",
+ "once_cell",
+ "phf",
+ "rand 0.9.5",
+ "regex",
+ "reqwest",
+ "ress",
+ "rquickjs",
+ "serde",
+ "serde_json",
+ "serde_plain",
+ "serde_with",
+ "sha1",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+ "urlencoding",
+]
 
 [[package]]
 name = "parking"
