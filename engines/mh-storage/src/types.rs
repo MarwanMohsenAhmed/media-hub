@@ -1,0 +1,102 @@
+//! Self-contained record types matching the SQLite schema in
+//! `migrations/0001_init.sql`. No database code lives here; these
+//! structs are what later storage tasks read and write.
+
+use std::path::PathBuf;
+
+use directories::UserDirs;
+use serde::{Deserialize, Serialize};
+
+/// User settings, stored as key/value rows in `settings`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredSettings {
+    pub download_dir: PathBuf,
+    pub default_preset: String,
+    pub max_concurrent_downloads: u8,
+    pub dark_mode: bool,
+    pub country_code: String,
+    pub language_code: String,
+}
+
+impl Default for StoredSettings {
+    fn default() -> Self {
+        let download_dir = UserDirs::new()
+            .and_then(|dirs| dirs.download_dir().map(PathBuf::from))
+            .map(|dir| dir.join("MediaHub"))
+            .unwrap_or_else(|| PathBuf::from("MediaHub"));
+        Self {
+            download_dir,
+            default_preset: "best_1080p".to_string(),
+            max_concurrent_downloads: 3,
+            dark_mode: true,
+            country_code: "US".to_string(),
+            language_code: "en".to_string(),
+        }
+    }
+}
+
+/// One row of `downloads`. Timestamps are Unix epoch seconds and
+/// `progress` is a `0.0..=1.0` fraction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredDownload {
+    pub id: String,
+    pub source_url: String,
+    pub title: String,
+    pub channel_name: String,
+    pub thumbnail_url: String,
+    pub preset: String,
+    pub status: String,
+    pub progress: f32,
+    pub total_bytes: Option<u64>,
+    pub downloaded_bytes: u64,
+    pub output_path: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One row of `watch_history`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredHistoryItem {
+    pub video_id: String,
+    pub title: String,
+    pub channel_name: String,
+    pub channel_id: String,
+    pub thumbnail_url: String,
+    pub duration_secs: u64,
+    pub source_url: String,
+    pub watched_at: i64,
+}
+
+/// One row of `subscriptions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredSubscription {
+    pub channel_id: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub subscribed_at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_defaults_are_sane() {
+        let settings = StoredSettings::default();
+        assert!(settings.download_dir.ends_with("MediaHub"));
+        assert_eq!(settings.default_preset, "best_1080p");
+        assert_eq!(settings.max_concurrent_downloads, 3);
+        assert!(settings.dark_mode);
+        assert_eq!(settings.country_code, "US");
+        assert_eq!(settings.language_code, "en");
+    }
+
+    #[test]
+    fn settings_round_trip_through_json() {
+        let settings = StoredSettings::default();
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: StoredSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(settings, back);
+    }
+}
