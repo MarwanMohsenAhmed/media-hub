@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MediaHub — Native Desktop Media Browser, Player &amp; Downloader</title>
+  <meta name="description" content="MediaHub is a fast, native Rust + GPUI desktop app for browsing, streaming, sniffing, and downloading media from YouTube, TikTok, Instagram, and 1,000+ sites." />
+  <style>
+    :root {
+      --bg: #080a0f;
+      --surface: #0f131b;
+      --card: #141925;
+      --card-hover: #1a2130;
+      --border: rgba(255, 255, 255, 0.08);
+      --text: #f3f5f9;
+      --muted: #98a2b3;
+      --accent: #e11d48;
+      --accent-hover: #f43f5e;
+      --green: #10b981;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(1200px 600px at 50% -120px, rgba(225, 29, 72, 0.16), transparent 65%), var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; text-decoration: none; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+    /* Nav */
+    header {
+      position: sticky; top: 0; z-index: 20;
+      backdrop-filter: blur(14px);
+      background: rgba(8, 10, 15, 0.78);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 64px;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      font-weight: 700; font-size: 18px; letter-spacing: -0.02em;
+    }
+    .brand-mark {
+      width: 28px; height: 28px; border-radius: 8px;
+      background: var(--accent); display: grid; place-items: center;
+      font-size: 12px; color: #fff; padding-left: 2px;
+      box-shadow: 0 0 20px rgba(225, 29, 72, 0.45);
+    }
+    .nav-links { display: flex; align-items: center; gap: 22px; font-size: 14px; color: var(--muted); }
+    .nav-links a:hover { color: var(--text); }
+    .nav-cta {
+      padding: 8px 16px; border-radius: 999px;
+      background: var(--accent); color: #fff !important; font-weight: 600;
+      transition: background 0.15s ease, transform 0.15s ease;
+    }
+    .nav-cta:hover { background: var(--accent-hover); transform: translateY(-1px); }
+
+    /* Hero */
+    .hero {
+      text-align: center;
+      padding: 88px 0 64px;
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 14px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border);
+      font-size: 13px; color: var(--muted);
+      margin-bottom: 24px;
+    }
+    .pill-dot {
+      width: 8px; height: 8px; border-radius: 50%; background: var(--green);
+      box-shadow: 0 0 10px var(--green);
+    }
+    h1 {
+      font-size: clamp(36px, 5.5vw, 60px);
+      font-weight: 800;
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      max-width: 820px;
+      margin: 0 auto 20px;
+    }
+    .hero p {
+      max-width: 640px; margin: 0 auto 36px;
+      font-size: 18px; color: var(--muted);
+    }
+    .hero-actions {
+      display: flex; flex-wrap: wrap; justify-content: center; gap: 14px;
+    }
+    .btn {
+      display: inline-flex; align-items: center; gap: 10px;
+      padding: 14px 26px; border-radius: 12px; font-weight: 600; font-size: 15px;
+      transition: all 0.15s ease; cursor: pointer;
+    }
+    .btn-primary {
+      background: var(--accent); color: #fff;
+      box-shadow: 0 10px 30px rgba(225, 29, 72, 0.35);
+    }
+    .btn-primary:hover { background: var(--accent-hover); transform: translateY(-2px); }
+    .btn-secondary {
+      background: var(--card); color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-secondary:hover { background: var(--card-hover); border-color: rgba(255,255,255,0.18); }
+    .meta-note {
+      margin-top: 16px; font-size: 13px; color: var(--muted);
+    }
+
+    /* Feature Grid */
+    .section { padding: 56px 0; }
+    .section-title {
+      font-size: 28px; font-weight: 700; letter-spacing: -0.02em;
+      margin-bottom: 10px; text-align: center;
+    }
+    .section-sub {
+      text-align: center; color: var(--muted); margin-bottom: 40px; font-size: 15px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 18px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .card:hover { background: var(--card-hover); border-color: rgba(225, 29, 72, 0.45); }
+    .card-badge {
+      display: inline-block;
+      padding: 4px 10px; border-radius: 8px;
+      background: rgba(225, 29, 72, 0.14); color: #fb7185;
+      font-size: 12px; font-weight: 600; margin-bottom: 12px;
+    }
+    .card h3 { font-size: 18px; margin-bottom: 8px; font-weight: 700; }
+    .card p { font-size: 14px; color: var(--muted); }
+
+    /* Quick Start & CLI */
+    .split {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 20px;
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 26px;
+    }
+    .panel h3 { font-size: 18px; margin-bottom: 14px; }
+    .steps { list-style: none; display: flex; flex-direction: column; gap: 12px; }
+    .steps li {
+      display: flex; gap: 12px; align-items: flex-start;
+      font-size: 14px; color: var(--muted);
+    }
+    .step-num {
+      flex-shrink: 0; width: 24px; height: 24px; border-radius: 50%;
+      background: rgba(225, 29, 72, 0.18); color: #fb7185;
+      font-size: 12px; font-weight: 700; display: grid; place-items: center;
+    }
+    pre {
+      background: #07090d;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      overflow-x: auto;
+      font-size: 13px;
+      color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      line-height: 1.55;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      margin-top: 56px;
+      padding: 28px 0 40px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    footer a { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#">
+        <span class="brand-mark">&#9654;</span>
+        <span>MediaHub</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#quickstart">Quick Start</a>
+        <a href="https://github.com/MarwanMohsenAhmed/media-hub" target="_blank" rel="noopener">GitHub</a>
+        <a class="nav-cta" href="https://github.com/MarwanMohsenAhmed/media-hub/releases/download/v0.6.0-beta.1/media-hub-v0.6.0-beta.1-windows-x64.zip">Download Beta</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="pill">
+        <span class="pill-dot"></span>
+        <span>v0.6.0-beta.1 &middot; First Public Beta for Windows x64</span>
+      </div>
+      <h1>Browse, Stream &amp; Download Media Without Browser Bloat.</h1>
+      <p>
+        MediaHub is a native Rust + GPUI desktop app combining a YouTube client, a multi-threaded downloader with FFmpeg auto-muxing, a floating cinema player, and a Universal WebView2 Browser with live stream sniffing.
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="https://github.com/MarwanMohsenAhmed/media-hub/releases/download/v0.6.0-beta.1/media-hub-v0.6.0-beta.1-windows-x64.zip">
+          Download Windows Beta (.zip)
+        </a>
+        <a class="btn btn-secondary" href="https://github.com/MarwanMohsenAhmed/media-hub/releases/tag/v0.6.0-beta.1" target="_blank" rel="noopener">
+          Release Notes
+        </a>
+        <a class="btn btn-secondary" href="https://github.com/MarwanMohsenAhmed/media-hub" target="_blank" rel="noopener">
+          Source Code
+        </a>
+      </div>
+      <div class="meta-note">Portable Windows 10/11 x64 binary &middot; Built in Rust &middot; SQLite-backed library</div>
+    </section>
+
+    <section id="features" class="section">
+      <h2 class="section-title">Everything In One Native Window</h2>
+      <p class="section-sub">Engineered for speed, multi-site compatibility, and zero Electron overhead.</p>
+      <div class="grid">
+        <article class="card">
+          <span class="card-badge">Rust + GPUI</span>
+          <h3>Native Desktop Shell</h3>
+          <p>Hardware-accelerated UI with custom Windows titlebar, Dark/Light themes, Subscriptions, Watch Later, and SQLite persistence.</p>
+        </article>
+        <article class="card">
+          <span class="card-badge">Downloader</span>
+          <h3>Multi-Threaded Range + FFmpeg Muxer</h3>
+          <p>Downloads parallel byte-range chunks, HLS (.m3u8) playlists, and merges high-res video + audio tracks automatically.</p>
+        </article>
+        <article class="card">
+          <span class="card-badge">Cinema Player</span>
+          <h3>Watch View, Fullscreen &amp; PiP</h3>
+          <p>Floating Glass HUD, Fullscreen, Theater mode, Persistent Bottom Mini-Player, and pop-out Picture-in-Picture window.</p>
+        </article>
+        <article class="card">
+          <span class="card-badge">Universal Browser</span>
+          <h3>Multi-Tab WebView2 + Live Sniffer</h3>
+          <p>Browse TikTok, Instagram, X, Twitch, or any site with zero-CA JavaScript stream detection and persistent logins.</p>
+        </article>
+        <article class="card">
+          <span class="card-badge">1,000+ Sites</span>
+          <h3>Universal URL Extraction</h3>
+          <p>Paste links into the Smart Omni-Bar or click Extract Page to pick resolutions and download directly to your library.</p>
+        </article>
+        <article class="card">
+          <span class="card-badge">Automation</span>
+          <h3>System Doctor &amp; Headless CLI</h3>
+          <p>Auto-installs and updates yt-dlp, FFmpeg, and Deno in one click, plus full CLI &amp; live GUI IPC remote control.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section">
+      <h2 class="section-title">Quick Start</h2>
+      <p class="section-sub">Up and running in under a minute.</p>
+      <div class="split">
+        <div class="panel">
+          <h3>Windows Desktop Setup</h3>
+          <ol class="steps">
+            <li><span class="step-num">1</span><span>Download <strong>media-hub-v0.6.0-beta.1-windows-x64.zip</strong> and extract <code>media-hub.exe</code> to any folder.</span></li>
+            <li><span class="step-num">2</span><span>Launch <code>media-hub.exe</code> (Edge WebView2 Runtime is built into Windows 10/11).</span></li>
+            <li><span class="step-num">3</span><span>Open <strong>Settings &rarr; System Doctor</strong> to auto-install or verify <code>yt-dlp</code>, <code>FFmpeg</code>, and <code>Deno</code>.</span></li>
+          </ol>
+        </div>
+        <div class="panel">
+          <h3>CLI &amp; Live Remote Control</h3>
+          <pre># Headless download (YouTube, TikTok, Instagram, etc.)
+media-hub.exe download "https://www.youtube.com/watch?v=..." --quality 1080p
+
+# Run environment diagnostics
+media-hub.exe doctor
+
+# Control a running MediaHub window
+media-hub.exe open "https://www.tiktok.com/@..."
+media-hub.exe navigate downloads</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">
+      MediaHub Beta &middot; Open Source on <a href="https://github.com/MarwanMohsenAhmed/media-hub" target="_blank" rel="noopener">GitHub</a> &middot; <a href="https://github.com/MarwanMohsenAhmed/media-hub/issues" target="_blank" rel="noopener">Report an Issue</a>
+    </div>
+  </footer>
+</body>
+</html>

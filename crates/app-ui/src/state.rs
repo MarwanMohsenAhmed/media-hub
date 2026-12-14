@@ -1,14 +1,16 @@
 //! Central GPUI state stores (`NavStore`, `SettingsStore`, `DownloadStore`, `LibraryStore`,
-//! `FeedStore`), `StorageGlobal`, and `YouTubeGlobal` (Phase 3).
+//! `FeedStore`), `StorageGlobal`, `YouTubeGlobal`, and `DownloadGlobal` (Phase 4).
 
-use std::path::Path;
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use core_downloader::DownloadManager;
+use core_downloader::paths;
 use core_storage::SqliteStorage;
 use core_types::{
-    AppRoute, AppSettings, ChannelPage, DetectedMedia, DetectedMediaType, DownloadStatus,
-    DownloadTask, FeedCategory, InspectorMode, PlaylistPage, SearchFilter, SearchResultItem,
-    SubscriptionItem, VideoDetails, VideoItem,
+    AppRoute, AppSettings, ChannelPage, DetectedMedia, DetectedMediaType, DownloadProgressEvent,
+    DownloadStatus, DownloadTask, FeedCategory, InspectorMode, PageCursor, PlaylistPage,
+    SearchFilter, SearchResultItem, SubscriptionItem, VideoDetails, VideoItem,
 };
 use core_youtube::RustyPipeService;
 use gpui::{App, Context, Entity, Global};
@@ -48,6 +50,109 @@ impl YouTubeGlobal {
     }
 }
 
+/// Global wrapper providing access to the live `DownloadManager` engine (Phase 4).
+#[derive(Clone)]
+pub struct DownloadGlobal(pub Arc<DownloadManager>);
+
+impl Global for DownloadGlobal {}
+
+impl DownloadGlobal {
+    pub fn init(manager: Arc<DownloadManager>, cx: &mut App) {
+        cx.set_global(Self(manager));
+    }
+
+    pub fn global(cx: &App) -> Arc<DownloadManager> {
+        cx.global::<Self>().0.clone()
+    }
+}
+
+/// Filter tabs for the full Download Manager view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadFilter {
+    All,
+    Active,
+    Queued,
+    Completed,
+    Failed,
+}
+
+impl DownloadFilter {
+    pub const ALL: [DownloadFilter; 5] = [
+        DownloadFilter::All,
+        DownloadFilter::Active,
+        DownloadFilter::Queued,
+        DownloadFilter::Completed,
+        DownloadFilter::Failed,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            DownloadFilter::All => "All",
+            DownloadFilter::Active => "Active",
+            DownloadFilter::Queued => "Queued",
+            DownloadFilter::Completed => "Completed",
+            DownloadFilter::Failed => "Failed",
+        }
+    }
+}
+
+/// Filter tabs for the Local Library view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryFilter {
+    All,
+    Video,
+    Audio,
+}
+
+impl LibraryFilter {
+    pub const ALL: [LibraryFilter; 3] = [
+        LibraryFilter::All,
+        LibraryFilter::Video,
+        LibraryFilter::Audio,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            LibraryFilter::All => "All Files",
+            LibraryFilter::Video => "Videos",
+            LibraryFilter::Audio => "Audio",
+        }
+    }
+}
+
+/// Sort order for Local Library items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySort {
+    Newest,
+    Largest,
+    Name,
+}
+
+impl LibrarySort {
+    pub const ALL: [LibrarySort; 3] = [
+        LibrarySort::Newest,
+        LibrarySort::Largest,
+        LibrarySort::Name,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            LibrarySort::Newest => "Newest",
+            LibrarySort::Largest => "Largest",
+            LibrarySort::Name => "Name",
+        }
+    }
+}
+
+/// Shared Grid / List display mode across collection views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Grid,
+    List,
+}
+
+pub type LibraryViewMode = ViewMode;
+
 /// Snapshot loaded from SQLite during startup hydration.
 pub struct InitialHydration {
     pub settings: AppSettings,
@@ -70,19 +175,27 @@ pub struct FeedStore {
     pub category: FeedCategory,
     pub home_state: LoadState,
     pub home_videos: Vec<VideoItem>,
+    pub home_next_cursor: Option<PageCursor>,
+    pub home_loading_more: bool,
 
     pub search_query: String,
     pub search_filter: SearchFilter,
     pub search_state: LoadState,
     pub search_results: Vec<SearchResultItem>,
+    pub search_next_cursor: Option<PageCursor>,
+    pub search_loading_more: bool,
 
     pub channel_id: Option<String>,
     pub channel_state: LoadState,
     pub channel_page: Option<ChannelPage>,
+    pub channel_next_cursor: Option<PageCursor>,
+    pub channel_loading_more: bool,
 
     pub playlist_id: Option<String>,
     pub playlist_state: LoadState,
     pub playlist_page: Option<PlaylistPage>,
+    pub playlist_next_cursor: Option<PageCursor>,
+    pub playlist_loading_more: bool,
 
     pub watch_video_id: Option<String>,
     pub watch_state: LoadState,
@@ -99,19 +212,27 @@ impl FeedStore {
             category: FeedCategory::Trending,
             home_state: LoadState::Idle,
             home_videos: Vec::new(),
+            home_next_cursor: None,
+            home_loading_more: false,
 
             search_query: String::new(),
             search_filter: SearchFilter::All,
             search_state: LoadState::Idle,
             search_results: Vec::new(),
+            search_next_cursor: None,
+            search_loading_more: false,
 
             channel_id: None,
             channel_state: LoadState::Idle,
             channel_page: None,
+            channel_next_cursor: None,
+            channel_loading_more: false,
 
             playlist_id: None,
             playlist_state: LoadState::Idle,
             playlist_page: None,
+            playlist_next_cursor: None,
+            playlist_loading_more: false,
 
             watch_video_id: None,
             watch_state: LoadState::Idle,
@@ -169,7 +290,7 @@ impl NavStore {
             },
             toasts: Vec::new(),
             browser_url: "https://www.twitch.tv/directory".to_string(),
-            bridge_status: "Tokio Bridge: Idle".to_string(),
+            bridge_status: "Tokio Bridge: Ready".to_string(),
             bridge_testing: false,
         }
     }
@@ -199,11 +320,6 @@ impl NavStore {
     pub fn start_mini_player(&mut self, video: VideoItem, cx: &mut Context<Self>) {
         self.mini_player_video = Some(video);
         self.mini_player_playing = true;
-        cx.notify();
-    }
-
-    pub fn toggle_mini_player_playback(&mut self, cx: &mut Context<Self>) {
-        self.mini_player_playing = !self.mini_player_playing;
         cx.notify();
     }
 
@@ -299,18 +415,31 @@ impl LibraryStore {
     }
 }
 
-/// Central download queue store hydrated directly from SQLite (never re-seeded with fake data).
+/// Central download queue store hydrated from SQLite and updated by live `DownloadProgressEvent`s.
 pub struct DownloadStore {
     pub tasks: Vec<DownloadTask>,
+    pub eta_secs: HashMap<Uuid, u64>,
+    pub status_messages: HashMap<Uuid, String>,
 }
 
 impl DownloadStore {
     pub fn from_persisted(tasks: Vec<DownloadTask>) -> Self {
-        Self { tasks }
+        Self {
+            tasks,
+            eta_secs: HashMap::new(),
+            status_messages: HashMap::new(),
+        }
     }
 
     pub fn active_count(&self) -> usize {
         self.tasks.iter().filter(|t| t.status.is_active()).count()
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| matches!(t.status, DownloadStatus::Queued))
+            .count()
     }
 
     pub fn queued_or_active_count(&self) -> usize {
@@ -333,10 +462,20 @@ impl DownloadStore {
             .sum()
     }
 
+    pub fn eta_for(&self, id: Uuid) -> Option<u64> {
+        self.eta_secs.get(&id).copied()
+    }
+
+    pub fn message_for(&self, id: Uuid) -> Option<&str> {
+        self.status_messages.get(&id).map(String::as_str)
+    }
+
+    /// Constructs a new `DownloadTask` with collision-safe output path and inserts it at the top.
     #[allow(clippy::too_many_arguments)]
-    pub fn enqueue_task(
+    pub fn create_task(
         &mut self,
         title: String,
+        channel: &str,
         source_url: String,
         format_label: String,
         quality_token: &str,
@@ -345,13 +484,32 @@ impl DownloadStore {
         total_bytes: Option<u64>,
         video_stream_url: Option<String>,
         audio_stream_url: Option<String>,
+        headers: Vec<(String, String)>,
+        cookies: Option<String>,
+        thumbnail_url: Option<String>,
+        is_audio_only: bool,
+        needs_muxing: bool,
+        media_type: Option<DetectedMediaType>,
         cx: &mut Context<Self>,
     ) -> DownloadTask {
-        let filename = settings.render_output_filename(&title, quality_token, ext);
-        let output_path = Path::new(&settings.download_dir)
-            .join(filename)
-            .to_string_lossy()
-            .into_owned();
+        let existing_paths: std::collections::HashSet<String> = self
+            .tasks
+            .iter()
+            .map(|t| t.output_path.to_ascii_lowercase())
+            .collect();
+        let output_path = paths::resolve_output_path_with_reserved(
+            settings,
+            &title,
+            channel,
+            quality_token,
+            ext,
+            |candidate| {
+                candidate.exists()
+                    || existing_paths.contains(&candidate.to_string_lossy().to_ascii_lowercase())
+            },
+        )
+        .to_string_lossy()
+        .into_owned();
 
         let task = DownloadTask {
             id: Uuid::new_v4(),
@@ -366,43 +524,80 @@ impl DownloadStore {
             active_threads: 0,
             video_stream_url,
             audio_stream_url,
+            headers,
+            cookies,
+            thumbnail_url,
+            is_audio_only,
+            needs_muxing,
+            media_type,
         };
         self.tasks.insert(0, task.clone());
         cx.notify();
         task
     }
 
+    /// Applies a live throttled `DownloadProgressEvent` from `core-downloader`.
+    /// Returns `(updated_task, status_changed)` so the shell can persist and toast transitions.
+    pub fn apply_progress_event(
+        &mut self,
+        ev: &DownloadProgressEvent,
+        cx: &mut Context<Self>,
+    ) -> Option<(DownloadTask, bool)> {
+        let task = self.tasks.iter_mut().find(|t| t.id == ev.task_id)?;
+        let status_changed = task.status != ev.status;
+
+        task.status = ev.status.clone();
+        task.bytes_downloaded = ev.bytes_downloaded;
+        if ev.total_bytes.is_some() {
+            task.total_bytes = ev.total_bytes;
+        }
+        task.speed_bytes_per_sec = ev.speed_bytes_per_sec;
+        task.active_threads = ev.active_threads;
+        if let Some(ref path) = ev.output_path {
+            task.output_path = path.clone();
+        }
+
+        if let Some(eta) = ev.eta_secs {
+            self.eta_secs.insert(ev.task_id, eta);
+        } else {
+            self.eta_secs.remove(&ev.task_id);
+        }
+
+        if let Some(ref msg) = ev.message {
+            self.status_messages.insert(ev.task_id, msg.clone());
+        } else if matches!(ev.status, DownloadStatus::Downloading) {
+            self.status_messages.remove(&ev.task_id);
+        }
+
+        let snapshot = task.clone();
+        cx.notify();
+        Some((snapshot, status_changed))
+    }
+
     pub fn remove_task(&mut self, id: Uuid, cx: &mut Context<Self>) {
         self.tasks.retain(|t| t.id != id);
+        self.eta_secs.remove(&id);
+        self.status_messages.remove(&id);
         cx.notify();
     }
 
     pub fn clear_completed(&mut self, cx: &mut Context<Self>) -> usize {
         let before = self.tasks.len();
-        self.tasks
-            .retain(|t| !matches!(t.status, DownloadStatus::Completed));
+        let mut removed_ids = Vec::new();
+        self.tasks.retain(|t| {
+            let keep = !matches!(t.status, DownloadStatus::Completed);
+            if !keep {
+                removed_ids.push(t.id);
+            }
+            keep
+        });
+        for id in removed_ids {
+            self.eta_secs.remove(&id);
+            self.status_messages.remove(&id);
+        }
         let removed = before.saturating_sub(self.tasks.len());
         cx.notify();
         removed
-    }
-
-    pub fn toggle_pause(&mut self, id: Uuid, cx: &mut Context<Self>) -> Option<DownloadTask> {
-        let task = self.tasks.iter_mut().find(|t| t.id == id)?;
-        match task.status {
-            DownloadStatus::Downloading => {
-                task.status = DownloadStatus::Paused;
-                task.speed_bytes_per_sec = 0;
-            }
-            DownloadStatus::Paused | DownloadStatus::Queued => {
-                task.status = DownloadStatus::Downloading;
-                task.speed_bytes_per_sec = 4_200_000;
-                task.active_threads = 6;
-            }
-            _ => return None,
-        }
-        let cloned = task.clone();
-        cx.notify();
-        Some(cloned)
     }
 }
 

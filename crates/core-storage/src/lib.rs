@@ -1,4 +1,4 @@
-//! Persistent SQLite storage engine for MediaHub Desktop (Phase 2 & Phase 3).
+//! Persistent SQLite storage engine for MediaHub Desktop (Phase 2, 3 & 4).
 //!
 //! Uses runtime `sqlx::query` calls (no compile-time `query!` macros) so the
 //! workspace builds and tests cleanly offline without `DATABASE_URL`.
@@ -10,7 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use core_types::{
-    AppSettings, DownloadStatus, DownloadTask, HistoryEntry, SubscriptionItem, VideoItem,
+    AppSettings, DetectedMediaType, DownloadStatus, DownloadTask, HistoryEntry, SubscriptionItem,
+    VideoItem,
 };
 use directories::ProjectDirs;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -187,6 +188,26 @@ fn decode_status(status: &str, error_message: Option<String>) -> DownloadStatus 
     }
 }
 
+fn encode_media_type(mt: Option<DetectedMediaType>) -> Option<&'static str> {
+    match mt {
+        Some(DetectedMediaType::Mp4) => Some("mp4"),
+        Some(DetectedMediaType::Hls) => Some("hls"),
+        Some(DetectedMediaType::Dash) => Some("dash"),
+        Some(DetectedMediaType::Audio) => Some("audio"),
+        None => None,
+    }
+}
+
+fn decode_media_type(mt: Option<String>) -> Option<DetectedMediaType> {
+    match mt.as_deref() {
+        Some("mp4") => Some(DetectedMediaType::Mp4),
+        Some("hls") => Some(DetectedMediaType::Hls),
+        Some("dash") => Some(DetectedMediaType::Dash),
+        Some("audio") => Some(DetectedMediaType::Audio),
+        _ => None,
+    }
+}
+
 #[async_trait]
 impl StorageService for SqliteStorage {
     async fn load_settings(&self) -> Result<AppSettings> {
@@ -234,6 +255,8 @@ impl StorageService for SqliteStorage {
 
     async fn upsert_download(&self, task: &DownloadTask) -> Result<()> {
         let (status_str, err_msg) = encode_status(&task.status);
+        let headers_json = serde_json::to_string(&task.headers).unwrap_or_else(|_| "[]".into());
+        let media_type_str = encode_media_type(task.media_type);
         let now = now_unix_secs();
 
         sqlx::query(
@@ -242,8 +265,18 @@ impl StorageService for SqliteStorage {
                  status, error_message, bytes_downloaded, total_bytes,
                  speed_bytes_per_sec, active_threads,
                  video_stream_url, audio_stream_url,
+                 headers_json, cookies, thumbnail_url,
+                 is_audio_only, needs_muxing, media_type,
                  created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ) VALUES (
+                 ?1, ?2, ?3, ?4, ?5,
+                 ?6, ?7, ?8, ?9,
+                 ?10, ?11,
+                 ?12, ?13,
+                 ?14, ?15, ?16,
+                 ?17, ?18, ?19,
+                 ?20, ?21
+             )
              ON CONFLICT(id) DO UPDATE SET
                  title = excluded.title,
                  source_url = excluded.source_url,
@@ -257,6 +290,12 @@ impl StorageService for SqliteStorage {
                  active_threads = excluded.active_threads,
                  video_stream_url = excluded.video_stream_url,
                  audio_stream_url = excluded.audio_stream_url,
+                 headers_json = excluded.headers_json,
+                 cookies = excluded.cookies,
+                 thumbnail_url = excluded.thumbnail_url,
+                 is_audio_only = excluded.is_audio_only,
+                 needs_muxing = excluded.needs_muxing,
+                 media_type = excluded.media_type,
                  updated_at = excluded.updated_at",
         )
         .bind(task.id.to_string())
@@ -272,6 +311,12 @@ impl StorageService for SqliteStorage {
         .bind(task.active_threads as i64)
         .bind(&task.video_stream_url)
         .bind(&task.audio_stream_url)
+        .bind(headers_json)
+        .bind(&task.cookies)
+        .bind(&task.thumbnail_url)
+        .bind(if task.is_audio_only { 1_i64 } else { 0_i64 })
+        .bind(if task.needs_muxing { 1_i64 } else { 0_i64 })
+        .bind(media_type_str)
         .bind(now)
         .bind(now)
         .execute(&self.pool)
@@ -285,7 +330,9 @@ impl StorageService for SqliteStorage {
             "SELECT id, title, source_url, output_path, format_label,
                     status, error_message, bytes_downloaded, total_bytes,
                     speed_bytes_per_sec, active_threads,
-                    video_stream_url, audio_stream_url
+                    video_stream_url, audio_stream_url,
+                    headers_json, cookies, thumbnail_url,
+                    is_audio_only, needs_muxing, media_type
              FROM download_tasks
              ORDER BY created_at DESC, rowid DESC",
         )
@@ -302,6 +349,14 @@ impl StorageService for SqliteStorage {
             let total_bytes: Option<i64> = row.try_get("total_bytes")?;
             let speed: i64 = row.try_get("speed_bytes_per_sec")?;
             let threads: i64 = row.try_get("active_threads")?;
+            let headers_json: String = row
+                .try_get::<Option<String>, _>("headers_json")?
+                .unwrap_or_else(|| "[]".into());
+            let headers: Vec<(String, String)> =
+                serde_json::from_str(&headers_json).unwrap_or_default();
+            let is_audio_only: i64 = row.try_get("is_audio_only").unwrap_or(0);
+            let needs_muxing: i64 = row.try_get("needs_muxing").unwrap_or(0);
+            let media_type_str: Option<String> = row.try_get("media_type").unwrap_or(None);
 
             tasks.push(DownloadTask {
                 id,
@@ -316,6 +371,12 @@ impl StorageService for SqliteStorage {
                 active_threads: threads.clamp(0, u8::MAX as i64) as u8,
                 video_stream_url: row.try_get("video_stream_url")?,
                 audio_stream_url: row.try_get("audio_stream_url")?,
+                headers,
+                cookies: row.try_get("cookies").unwrap_or(None),
+                thumbnail_url: row.try_get("thumbnail_url").unwrap_or(None),
+                is_audio_only: is_audio_only != 0,
+                needs_muxing: needs_muxing != 0,
+                media_type: decode_media_type(media_type_str),
             });
         }
         Ok(tasks)
@@ -554,6 +615,7 @@ mod tests {
             dark_mode: false,
             clipboard_monitor: false,
             auto_mux_ffmpeg: false,
+            enable_ytdlp_fallback: false,
         };
         storage.save_settings(&updated).await.unwrap();
 
@@ -586,13 +648,19 @@ mod tests {
             active_threads: 4,
             video_stream_url: Some("https://cdn.example.com/video_1080p.mp4".to_string()),
             audio_stream_url: Some("https://cdn.example.com/audio_140.m4a".to_string()),
+            headers: vec![("Referer".into(), "https://example.com/".into())],
+            cookies: Some("session=abc123".into()),
+            thumbnail_url: Some("https://example.com/thumb.jpg".into()),
+            is_audio_only: false,
+            needs_muxing: true,
+            media_type: Some(DetectedMediaType::Mp4),
         };
         let task_b = DownloadTask {
             id: Uuid::new_v4(),
             title: "Second Video".to_string(),
-            source_url: "https://example.com/b.mp4".to_string(),
+            source_url: "https://example.com/b.m3u8".to_string(),
             output_path: "/tmp/b.mp4".to_string(),
-            format_label: "720p · MP4".to_string(),
+            format_label: "720p · HLS".to_string(),
             status: DownloadStatus::Failed("Network reset".to_string()),
             bytes_downloaded: 12_000,
             total_bytes: Some(50_000),
@@ -600,6 +668,12 @@ mod tests {
             active_threads: 0,
             video_stream_url: None,
             audio_stream_url: None,
+            headers: Vec::new(),
+            cookies: None,
+            thumbnail_url: None,
+            is_audio_only: false,
+            needs_muxing: false,
+            media_type: Some(DetectedMediaType::Hls),
         };
 
         storage.upsert_download(&task_a).await.unwrap();
@@ -613,6 +687,7 @@ mod tests {
             list[0].status,
             DownloadStatus::Failed("Network reset".to_string())
         );
+        assert_eq!(list[0].media_type, Some(DetectedMediaType::Hls));
         assert_eq!(
             list[1].video_stream_url.as_deref(),
             Some("https://cdn.example.com/video_1080p.mp4")
@@ -621,6 +696,10 @@ mod tests {
             list[1].audio_stream_url.as_deref(),
             Some("https://cdn.example.com/audio_140.m4a")
         );
+        assert_eq!(list[1].headers, vec![("Referer".into(), "https://example.com/".into())]);
+        assert_eq!(list[1].cookies.as_deref(), Some("session=abc123"));
+        assert!(list[1].needs_muxing);
+        assert_eq!(list[1].media_type, Some(DetectedMediaType::Mp4));
 
         // Update task_a to Completed and clear completed.
         task_a.status = DownloadStatus::Completed;

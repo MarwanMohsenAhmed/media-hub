@@ -1,11 +1,20 @@
-//! Universal browser network media sniffer contract (implemented in Phase 6).
+//! Universal browser network media sniffer & filtering engine (Phase 6).
+
+pub mod engine;
+pub mod js_hook;
 
 use anyhow::Result;
 use async_channel::Receiver;
 use async_trait::async_trait;
 use core_types::{CoreError, DetectedMedia};
 
-/// Async contract for intercepting HLS, DASH, and direct MP4 media streams from browser traffic.
+pub use engine::{
+    SnifferEngine, SnifferIpcMessage, SnifferUpdate, classify_and_build_media,
+    is_internal_browser_url,
+};
+pub use js_hook::SNIFFER_INIT_SCRIPT;
+
+/// Async contract for intercepting HLS, DASH, MP4, and Audio media streams from browser traffic.
 #[async_trait]
 pub trait MediaSniffer: Send + Sync {
     async fn start_session(&self, target_url: &str) -> Result<()>;
@@ -14,7 +23,7 @@ pub trait MediaSniffer: Send + Sync {
     fn subscribe_detected(&self) -> Receiver<DetectedMedia>;
 }
 
-/// Phase 1 placeholder implementation.
+/// Phase 1 placeholder implementation (kept for compatibility).
 #[derive(Debug, Default)]
 pub struct StubMediaSniffer;
 

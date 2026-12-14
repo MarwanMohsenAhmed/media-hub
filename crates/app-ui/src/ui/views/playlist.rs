@@ -3,18 +3,24 @@
 
 use std::ops::Range;
 
-use gpui::{AnyElement, Context, MouseButton, div, prelude::*, px, uniform_list};
+use gpui::{AnyElement, Context, MouseButton, Window, div, prelude::*, px, uniform_list};
 
-use crate::state::LoadState;
+use crate::state::{LoadState, ViewMode};
 use crate::theme::{
-    RADIUS_LG, RADIUS_MD, RADIUS_SM, SP_LG, SP_MD, TEXT_BASE, TEXT_SM, TEXT_XL, TEXT_XS, Theme,
+    RADIUS_LG, RADIUS_MD, RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_SM, TEXT_XL, TEXT_XS,
+    Theme,
 };
 use crate::ui::shell::AppShell;
-use crate::ui::views::{render_cached_thumbnail, render_error_card};
+use crate::ui::views::{
+    VideoGridLayout, download_status_for_video, render_cached_thumbnail, render_error_card,
+    render_load_more_footer, render_loading_list_skeletons, render_loading_skeleton_grid_for,
+    render_video_card_sized, render_view_mode_toggle,
+};
 
 pub fn render_playlist_view(
     shell: &mut AppShell,
     route_playlist_id: &str,
+    window: &Window,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
     let t = *Theme::global(cx);
@@ -22,23 +28,32 @@ pub fn render_playlist_view(
         let feed = shell.feed.read(cx);
         (feed.playlist_state.clone(), feed.playlist_page.clone())
     };
+    let (sidebar_collapsed, inspector_open) = {
+        let nav = shell.nav.read(cx);
+        (nav.sidebar_collapsed, nav.inspector.is_open())
+    };
+    let grid = VideoGridLayout::from_window(window, sidebar_collapsed, inspector_open, SP_LG * 2.0);
+    let view_mode = shell.playlist_view_mode;
     let pid_owned = route_playlist_id.to_string();
 
     match state {
         LoadState::Idle | LoadState::Loading if page_opt.is_none() => div()
             .size_full()
             .p(px(SP_LG))
-            .child(
-                div()
-                    .p(px(24.0))
-                    .rounded(px(RADIUS_LG))
-                    .bg(t.card_bg)
-                    .border_1()
-                    .border_color(t.border)
-                    .text_size(px(TEXT_SM))
-                    .text_color(t.text_secondary)
-                    .child(format!("Loading YouTube playlist ({route_playlist_id})...")),
-            )
+            .flex()
+            .flex_col()
+            .child(match view_mode {
+                ViewMode::Grid => render_loading_skeleton_grid_for(
+                    &format!("Loading YouTube playlist ({route_playlist_id})..."),
+                    grid,
+                    cx,
+                ),
+                ViewMode::List => render_loading_list_skeletons(
+                    &format!("Loading YouTube playlist ({route_playlist_id})..."),
+                    6,
+                    cx,
+                ),
+            })
             .into_any_element(),
         LoadState::Error(err) => div()
             .size_full()
@@ -96,25 +111,51 @@ pub fn render_playlist_view(
                 )
                 .child(
                     div()
-                        .id("playlist-queue-all")
-                        .px(px(16.0))
-                        .py(px(9.0))
-                        .rounded(px(RADIUS_MD))
-                        .bg(t.accent)
-                        .hover(move |s| s.bg(t.accent_hover))
-                        .text_size(px(TEXT_SM))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(t.accent_text)
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.queue_all_playlist_videos(videos_for_batch.clone(), cx);
-                            }),
-                        )
-                        .child(format!("↓ Queue All Videos ({})", page.videos.len())),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(SP_SM))
+                        .child(render_view_mode_toggle(
+                            "playlist",
+                            view_mode,
+                            |this, next, cx| {
+                                this.playlist_view_mode = next;
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .id("playlist-queue-all")
+                                .px(px(16.0))
+                                .py(px(9.0))
+                                .rounded(px(RADIUS_MD))
+                                .bg(t.accent)
+                                .hover(move |s| s.bg(t.accent_hover))
+                                .text_size(px(TEXT_SM))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.accent_text)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.queue_all_playlist_videos(
+                                            videos_for_batch.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(format!("↓ Queue All Videos ({})", page.videos.len())),
+                        ),
                 );
 
+            let (has_more, loading_more) = {
+                let feed = shell.feed.read(cx);
+                (
+                    feed.playlist_next_cursor.is_some(),
+                    feed.playlist_loading_more,
+                )
+            };
             let count = page.videos.len();
             let body: AnyElement = if count == 0 {
                 div()
@@ -124,17 +165,89 @@ pub fn render_playlist_view(
                     .child("This playlist contains no publicly accessible videos.")
                     .into_any_element()
             } else {
-                uniform_list(
+                let row_count = match view_mode {
+                    ViewMode::Grid => count.div_ceil(grid.cols),
+                    ViewMode::List => count,
+                };
+                let list_el = uniform_list(
                     "playlist-videos-list",
-                    count,
-                    cx.processor(|this, range: Range<usize>, _window, cx| {
-                        let videos = this
-                            .feed
-                            .read(cx)
-                            .playlist_page
-                            .as_ref()
-                            .map(|p| p.videos.clone())
-                            .unwrap_or_default();
+                    row_count,
+                    cx.processor(|this, range: Range<usize>, window, cx| {
+                        let (videos, has_more, loading_more) = {
+                            let feed = this.feed.read(cx);
+                            (
+                                feed.playlist_page
+                                    .as_ref()
+                                    .map(|p| p.videos.clone())
+                                    .unwrap_or_default(),
+                                feed.playlist_next_cursor.is_some(),
+                                feed.playlist_loading_more,
+                            )
+                        };
+                        if this.playlist_view_mode == ViewMode::Grid {
+                            let (sidebar_collapsed, inspector_open) = {
+                                let nav = this.nav.read(cx);
+                                (nav.sidebar_collapsed, nav.inspector.is_open())
+                            };
+                            let layout = VideoGridLayout::from_window(
+                                window,
+                                sidebar_collapsed,
+                                inspector_open,
+                                SP_LG * 2.0,
+                            );
+                            if has_more
+                                && !loading_more
+                                && (range.end * layout.cols) + layout.cols >= videos.len()
+                            {
+                                cx.spawn(async move |weak, cx| {
+                                    let _ = weak
+                                        .update(cx, |shell, cx| shell.load_more_playlist(cx));
+                                })
+                                .detach();
+                            }
+                            let mut rows = Vec::with_capacity(range.len());
+                            for row_idx in range {
+                                let start = row_idx * layout.cols;
+                                if start >= videos.len() {
+                                    continue;
+                                }
+                                let end = (start + layout.cols).min(videos.len());
+                                let mut cols: Vec<AnyElement> = Vec::with_capacity(layout.cols);
+                                let card_theme = *Theme::global(cx);
+                                for video in &videos[start..end] {
+                                    let dl_status = download_status_for_video(this, video, cx);
+                                    cols.push(render_video_card_sized(
+                                        this,
+                                        video,
+                                        "pl-card",
+                                        layout.thumb_height,
+                                        dl_status,
+                                        card_theme,
+                                        cx,
+                                    ));
+                                }
+                                while cols.len() < layout.cols {
+                                    cols.push(div().flex_1().min_w_0().into_any_element());
+                                }
+                                rows.push(
+                                    div()
+                                        .w_full()
+                                        .pb(px(layout.gap))
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(layout.gap))
+                                        .children(cols)
+                                        .into_any_element(),
+                                );
+                            }
+                            return rows;
+                        }
+                        if has_more && !loading_more && range.end + 4 >= videos.len() {
+                            cx.spawn(async move |weak, cx| {
+                                let _ = weak.update(cx, |shell, cx| shell.load_more_playlist(cx));
+                            })
+                            .detach();
+                        }
                         let t = *Theme::global(cx);
                         let mut rows = Vec::with_capacity(range.len());
 
@@ -245,9 +358,37 @@ pub fn render_playlist_view(
                         rows
                     }),
                 )
+                .track_scroll(&shell.playlist_scroll)
                 .flex_1()
                 .w_full()
-                .into_any_element()
+                .into_any_element();
+
+                let scroll_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list_el)
+                    .child(shell.render_vertical_scrollbar(
+                        "playlist-scrollbar",
+                        shell.playlist_scroll.0.borrow().base_handle.clone(),
+                        t,
+                        cx,
+                    ));
+
+                let mut container = div().flex().flex_col().flex_1().min_h_0().w_full().child(scroll_row);
+                if let Some(footer) = render_load_more_footer(
+                    "playlist-load-more",
+                    count,
+                    has_more,
+                    loading_more,
+                    |this, cx| this.load_more_playlist(cx),
+                    cx,
+                ) {
+                    container = container.child(footer);
+                }
+                container.into_any_element()
             };
 
             div()

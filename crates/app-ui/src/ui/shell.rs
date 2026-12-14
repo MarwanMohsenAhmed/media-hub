@@ -8,46 +8,60 @@
 //!   - Zone 4: Docked Contextual Inspector Drawer (`340px`, flex sibling — NEVER an overlay)
 //! - Zone 5: Persistent Bottom Bar (32px Status Bar / 68px Mini-Player)
 
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use core_router::classify_input;
+use core_downloader::FfmpegStatus;
+use core_router::{classify_input, detect_platform};
 use core_storage::StorageService;
 use core_types::{
-    AppRoute, AppSettings, DetectedMedia, DownloadStatus, FeedCategory, HistoryEntry,
-    InspectorMode, MediaPlatform, RouteAction, SearchFilter, StreamFormat, SubscriptionItem,
-    VideoItem, format_bytes, format_speed,
+    AppRoute, AppSettings, DetectedMedia, DetectedMediaType, DoctorFixAction, DoctorReport,
+    DoctorSeverity, DownloadStatus, FeedCategory, HistoryEntry, InspectorMode, ManagedToolId,
+    MediaPlatform, RouteAction, SearchFilter, StreamFormat, SubscriptionItem, ToolProgressEvent,
+    ToolUpdateStage, VideoItem, managed_bin_dir,
 };
-use core_youtube::YouTubeService;
+use core_youtube::{EngineStatus, YouTubeService};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Window, actions, div,
-    prelude::*, px, relative, rgb,
+    App, Context, Entity, FocusHandle, Focusable, MouseButton, MouseMoveEvent, ScrollHandle,
+    UniformListScrollHandle, Window, actions, div, point, prelude::*, px,
 };
 use uuid::Uuid;
 
 use crate::bridge::TokioBridge;
+use crate::browser_host::{self, BrowserBackend, BrowserIpcEvent, ViewportRect};
+use crate::browser_store::{BrowserStore, BrowserStoreEntity};
+use crate::ipc::{IpcCommand, IpcRequest, IpcResponse};
+use crate::player_store::{PlayerStore, PlayerStoreEntity};
 use crate::state::{
-    DownloadStore, DownloadStoreEntity, FeedStore, FeedStoreEntity, InitialHydration, LibraryStore,
-    LibraryStoreEntity, LoadState, NavStore, NavStoreEntity, SettingsStore, SettingsStoreEntity,
-    StorageGlobal, ToastKind, YouTubeGlobal, mock_detected_media,
+    DownloadFilter, DownloadGlobal, DownloadStore, DownloadStoreEntity, FeedStore, FeedStoreEntity,
+    InitialHydration, LibraryFilter, LibrarySort, LibraryStore, LibraryStoreEntity,
+    LibraryViewMode, LoadState, NavStore, NavStoreEntity, SettingsStore, SettingsStoreEntity,
+    StorageGlobal, ToastKind, ViewMode, YouTubeGlobal, mock_detected_media,
 };
-use crate::theme::{
-    RADIUS_LG, RADIUS_MD, RADIUS_SM, SP_LG, SP_MD, SP_SM, SP_XL, SP_XS, TEXT_BASE, TEXT_LG,
-    TEXT_SM, TEXT_XL, TEXT_XS, Theme, ThemeMode,
-};
+use crate::theme::{RADIUS_SM, TEXT_SM, Theme, ThemeMode};
 use crate::thumbnails::{ThumbnailCache, ThumbnailCacheEntity};
+use crate::ui::components::scrollbar::ScrollbarDrag;
 use crate::ui::text_input::{TextInput, TextInputEvent};
-use crate::ui::views::channel::render_channel_view;
-use crate::ui::views::home::render_home_view;
-use crate::ui::views::playlist::render_playlist_view;
-use crate::ui::views::search::render_search_view;
-use crate::ui::views::settings::render_settings_view;
-use crate::ui::views::{render_cached_thumbnail, render_error_card};
 
-actions!(media_hub, [CloseInspector, ToggleSidebar, OpenDownloads]);
+actions!(
+    media_hub,
+    [
+        CloseInspector,
+        ToggleSidebar,
+        OpenDownloads,
+        PlayerTogglePlayPause,
+        PlayerSeekBack,
+        PlayerSeekFwd,
+        PlayerToggleMute,
+        PlayerToggleTheater
+    ]
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FormatTab {
+pub(crate) enum FormatTab {
     Video,
     Audio,
 }
@@ -61,12 +75,45 @@ pub struct AppShell {
     pub library: LibraryStoreEntity,
     pub feed: FeedStoreEntity,
     pub thumbs: ThumbnailCacheEntity,
-    omni_input: Entity<TextInput>,
-    picker_title_input: Entity<TextInput>,
+    pub player: PlayerStoreEntity,
+    pub browser: BrowserStoreEntity,
+    pub browser_host: Rc<RefCell<Box<dyn BrowserBackend>>>,
+    pub browser_viewport_bounds: Rc<Cell<Option<ViewportRect>>>,
+    pub(crate) omni_input: Entity<TextInput>,
+    pub(crate) browser_addr_input: Entity<TextInput>,
+    pub(crate) picker_title_input: Entity<TextInput>,
     pub download_dir_input: Entity<TextInput>,
-    detected_media: Vec<DetectedMedia>,
-    format_tab: FormatTab,
-    selected_format_id: String,
+    pub(crate) detected_media: Vec<DetectedMedia>,
+    pub(crate) format_tab: FormatTab,
+    pub(crate) selected_format_id: String,
+    pub download_filter: DownloadFilter,
+    pub library_filter: LibraryFilter,
+    pub library_sort: LibrarySort,
+    pub library_view_mode: LibraryViewMode,
+    pub downloads_view_mode: ViewMode,
+    pub home_view_mode: ViewMode,
+    pub search_view_mode: ViewMode,
+    pub channel_view_mode: ViewMode,
+    pub playlist_view_mode: ViewMode,
+    pub watch_later_view_mode: ViewMode,
+    pub subscriptions_view_mode: ViewMode,
+    pub library_disk_cache: HashMap<Uuid, (bool, u64)>,
+    last_db_flush: HashMap<Uuid, Instant>,
+    pub engine_status: EngineStatus,
+    pub ffmpeg_status: FfmpegStatus,
+    pub tool_progress: HashMap<ManagedToolId, ToolProgressEvent>,
+    pub latest_tool_versions: HashMap<ManagedToolId, String>,
+    pub checking_tool_updates: bool,
+    pub batch_updating_tools: bool,
+    pub doctor_report: Option<DoctorReport>,
+    pub doctor_running: bool,
+    pub main_stage_scroll: ScrollHandle,
+    pub inspector_scroll: ScrollHandle,
+    pub home_scroll: UniformListScrollHandle,
+    pub search_scroll: UniformListScrollHandle,
+    pub channel_scroll: UniformListScrollHandle,
+    pub playlist_scroll: UniformListScrollHandle,
+    pub scrollbar_drag: Option<ScrollbarDrag>,
 }
 
 impl Focusable for AppShell {
@@ -76,7 +123,11 @@ impl Focusable for AppShell {
 }
 
 impl AppShell {
-    pub fn new(hydration: InitialHydration, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        hydration: InitialHydration,
+        ipc_rx: Option<async_channel::Receiver<IpcRequest>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let initial_dark = hydration.settings.dark_mode;
         let initial_dl_dir = hydration.settings.download_dir.clone();
 
@@ -88,6 +139,11 @@ impl AppShell {
         let feed = cx.new(|_| FeedStore::new());
         let thumb_dir = StorageGlobal::global(cx).thumbnail_cache_dir();
         let thumbs = cx.new(|_| ThumbnailCache::new(thumb_dir));
+        let player = cx.new(PlayerStore::new);
+        let browser = cx.new(BrowserStore::new);
+        let (browser_ipc_tx, browser_ipc_rx) = async_channel::bounded::<BrowserIpcEvent>(256);
+        let browser_host = Rc::new(RefCell::new(browser_host::create_backend(browser_ipc_tx)));
+        let browser_viewport_bounds = Rc::new(Cell::new(None));
 
         let omni_input = cx.new(|cx| {
             TextInput::new(
@@ -96,6 +152,8 @@ impl AppShell {
                 cx,
             )
         });
+        let browser_addr_input =
+            cx.new(|cx| TextInput::new("Enter URL or search web...", "", cx));
         let picker_title_input = cx.new(|cx| TextInput::new("Output title...", "", cx));
         let download_dir_input =
             cx.new(|cx| TextInput::new("Download folder path...", initial_dl_dir, cx));
@@ -106,6 +164,18 @@ impl AppShell {
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
         cx.observe(&feed, |_, _, cx| cx.notify()).detach();
         cx.observe(&thumbs, |_, _, cx| cx.notify()).detach();
+        cx.observe(&player, |_, _, cx| cx.notify()).detach();
+        cx.observe(&browser, |_, _, cx| cx.notify()).detach();
+
+        cx.subscribe(
+            &browser_addr_input,
+            |this, _input, event: &TextInputEvent, cx| {
+                if let TextInputEvent::Submit(raw) = event {
+                    this.browser_navigate_active(raw, cx);
+                }
+            },
+        )
+        .detach();
 
         cx.subscribe(
             &omni_input,
@@ -135,15 +205,542 @@ impl AppShell {
             library,
             feed,
             thumbs,
+            player,
+            browser,
+            browser_host,
+            browser_viewport_bounds,
             omni_input,
+            browser_addr_input,
             picker_title_input,
             download_dir_input,
             detected_media: mock_detected_media(),
             format_tab: FormatTab::Video,
             selected_format_id: String::new(),
+            download_filter: DownloadFilter::All,
+            library_filter: LibraryFilter::All,
+            library_sort: LibrarySort::Newest,
+            library_view_mode: LibraryViewMode::Grid,
+            downloads_view_mode: ViewMode::List,
+            home_view_mode: ViewMode::Grid,
+            search_view_mode: ViewMode::List,
+            channel_view_mode: ViewMode::Grid,
+            playlist_view_mode: ViewMode::List,
+            watch_later_view_mode: ViewMode::Grid,
+            subscriptions_view_mode: ViewMode::Grid,
+            library_disk_cache: HashMap::new(),
+            last_db_flush: HashMap::new(),
+            engine_status: EngineStatus::default(),
+            ffmpeg_status: FfmpegStatus::default(),
+            tool_progress: HashMap::new(),
+            latest_tool_versions: HashMap::new(),
+            checking_tool_updates: false,
+            batch_updating_tools: false,
+            doctor_report: None,
+            doctor_running: false,
+            main_stage_scroll: ScrollHandle::new(),
+            inspector_scroll: ScrollHandle::new(),
+            home_scroll: UniformListScrollHandle::new(),
+            search_scroll: UniformListScrollHandle::new(),
+            channel_scroll: UniformListScrollHandle::new(),
+            playlist_scroll: UniformListScrollHandle::new(),
+            scrollbar_drag: None,
         };
+        shell.start_download_event_loop(cx);
+        shell.start_browser_ipc_loop(browser_ipc_rx, cx);
+        if let Some(rx) = ipc_rx {
+            shell.start_ipc_loop(rx, cx);
+        }
+        shell.refresh_engine_status(cx);
         shell.load_home_feed(FeedCategory::Trending, false, cx);
         shell
+    }
+
+    fn start_ipc_loop(
+        &mut self,
+        rx: async_channel::Receiver<IpcRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |weak_shell, cx| {
+            while let Ok((cmd, reply_tx)) = rx.recv().await {
+                let res = weak_shell.update(cx, |shell, cx| {
+                    let resp = shell.handle_ipc_command(cmd, cx);
+                    let _ = reply_tx.send(resp);
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_ipc_command(&mut self, cmd: IpcCommand, cx: &mut Context<Self>) -> IpcResponse {
+        match cmd {
+            IpcCommand::Open { input } => {
+                self.omni_input
+                    .update(cx, |ti, cx| ti.set_value(input.clone(), cx));
+                self.route_raw_input(&input, cx);
+                IpcResponse::ok(format!("Opened '{input}'"))
+            }
+            IpcCommand::Navigate { route } => {
+                let target = match route.to_ascii_lowercase().as_str() {
+                    "home" => AppRoute::Home,
+                    "subscriptions" | "subs" => AppRoute::Subscriptions,
+                    "watch-later" | "watchlater" | "later" => AppRoute::WatchLater,
+                    "browser" => AppRoute::Browser,
+                    "downloads" | "dl" => AppRoute::Downloads,
+                    "library" | "lib" => AppRoute::Library,
+                    "settings" => AppRoute::Settings,
+                    other => {
+                        return IpcResponse::err(format!("unknown route '{other}'"));
+                    }
+                };
+                self.nav.update(cx, |nav, cx| nav.navigate(target, cx));
+                IpcResponse::ok(format!("Navigated to {route}"))
+            }
+            IpcCommand::PauseAll => {
+                self.pause_all_downloads(cx);
+                IpcResponse::ok("Paused all active/queued downloads")
+            }
+            IpcCommand::ResumeAll => {
+                self.resume_all_downloads(cx);
+                IpcResponse::ok("Resumed paused/failed downloads")
+            }
+            IpcCommand::Theme { mode } => match mode.to_ascii_lowercase().as_str() {
+                "toggle" => {
+                    self.toggle_theme(cx);
+                    let current = if matches!(self.nav.read(cx).theme_mode, ThemeMode::Dark) {
+                        "dark"
+                    } else {
+                        "light"
+                    };
+                    IpcResponse::ok(format!("Theme switched to {current}"))
+                }
+                "dark" => {
+                    if !matches!(self.nav.read(cx).theme_mode, ThemeMode::Dark) {
+                        self.toggle_theme(cx);
+                    }
+                    IpcResponse::ok("Theme set to dark")
+                }
+                "light" => {
+                    if !matches!(self.nav.read(cx).theme_mode, ThemeMode::Light) {
+                        self.toggle_theme(cx);
+                    }
+                    IpcResponse::ok("Theme set to light")
+                }
+                other => IpcResponse::err(format!("unknown theme mode '{other}'")),
+            },
+            IpcCommand::Status => {
+                let route_title = self.nav.read(cx).route.title().to_string();
+                let theme = if matches!(self.nav.read(cx).theme_mode, ThemeMode::Dark) {
+                    "dark"
+                } else {
+                    "light"
+                };
+                let dl = self.downloads.read(cx);
+                let data = serde_json::json!({
+                    "route": route_title,
+                    "theme": theme,
+                    "active_downloads": dl.active_count(),
+                    "queued_downloads": dl.queued_count(),
+                    "total_downloads": dl.tasks.len(),
+                    "speed_bytes_per_sec": dl.aggregate_speed_bytes_per_sec(),
+                });
+                IpcResponse::with_data("MediaHub GUI is running", data)
+            }
+            IpcCommand::SyncDownloads => {
+                let storage = StorageGlobal::global(cx);
+                TokioBridge::spawn_for_entity(
+                    cx,
+                    async move { storage.list_downloads().await },
+                    |shell, res, cx| {
+                        if let Ok(db_tasks) = res {
+                            shell.downloads.update(cx, |store, cx| {
+                                // Keep any actively downloading/muxing in-memory task state,
+                                // and merge external CLI additions/completions/removals from SQLite.
+                                let active_map: std::collections::HashMap<Uuid, core_types::DownloadTask> = store
+                                    .tasks
+                                    .iter()
+                                    .filter(|t| {
+                                        matches!(
+                                            t.status,
+                                            DownloadStatus::Downloading | DownloadStatus::Muxing
+                                        )
+                                    })
+                                    .map(|t| (t.id, t.clone()))
+                                    .collect();
+                                store.tasks = db_tasks
+                                    .into_iter()
+                                    .map(|t| active_map.get(&t.id).cloned().unwrap_or(t))
+                                    .collect();
+                                cx.notify();
+                            });
+                            shell.library_disk_cache.clear();
+                            cx.notify();
+                        }
+                    },
+                );
+                IpcResponse::ok("Synced downloads from SQLite")
+            }
+        }
+    }
+
+    /// Consumes throttled `DownloadProgressEvent`s from `core-downloader` on the GPUI foreground
+    /// executor without ever blocking UI frames.
+    fn start_download_event_loop(&mut self, cx: &mut Context<Self>) {
+        let rx = DownloadGlobal::global(cx).subscribe();
+        cx.spawn(async move |weak_shell, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let updated = weak_shell.update(cx, |shell, cx| {
+                    let applied = shell
+                        .downloads
+                        .update(cx, |store, cx| store.apply_progress_event(&ev, cx));
+
+                    if let Some((task, status_changed)) = applied {
+                        let now = Instant::now();
+                        let should_flush = status_changed
+                            || shell
+                                .last_db_flush
+                                .get(&task.id)
+                                .map(|prev| now.duration_since(*prev) >= Duration::from_secs(2))
+                                .unwrap_or(true);
+
+                        if should_flush {
+                            shell.last_db_flush.insert(task.id, now);
+                            let storage = StorageGlobal::global(cx);
+                            let task_for_db = task.clone();
+                            TokioBridge::spawn_detached(cx, async move {
+                                let _ = storage.upsert_download(&task_for_db).await;
+                            });
+                        }
+
+                        if status_changed {
+                            match &task.status {
+                                DownloadStatus::Completed => {
+                                    shell.push_auto_toast(
+                                        format!("Completed '{}'", task.title),
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                }
+                                DownloadStatus::Failed(reason) => {
+                                    shell.push_auto_toast(
+                                        format!("Failed '{}': {reason}", task.title),
+                                        ToastKind::Warning,
+                                        cx,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+
+    pub fn is_tool_busy(&self, tool: ManagedToolId) -> bool {
+        self.tool_progress
+            .get(&tool)
+            .map(ToolProgressEvent::is_active)
+            .unwrap_or(false)
+    }
+
+    pub fn any_tool_busy(&self) -> bool {
+        self.batch_updating_tools
+            || self.checking_tool_updates
+            || self.tool_progress.values().any(ToolProgressEvent::is_active)
+    }
+
+    pub fn check_for_tool_updates(&mut self, cx: &mut Context<Self>) {
+        if self.any_tool_busy() {
+            return;
+        }
+        self.checking_tool_updates = true;
+        cx.notify();
+
+        let yt = YouTubeGlobal::global(cx);
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move {
+                let (mut yt_versions, ffmpeg_ver, engine, ffmpeg) = tokio::join!(
+                    core_youtube::check_latest_youtube_tool_versions(),
+                    core_downloader::check_latest_ffmpeg_version(),
+                    yt.engine_status(),
+                    core_downloader::inspect_ffmpeg_status(),
+                );
+                if let Some(ver) = ffmpeg_ver {
+                    yt_versions.insert(ManagedToolId::Ffmpeg, ver);
+                }
+                (yt_versions, engine, ffmpeg)
+            },
+            |shell, (versions, engine, ffmpeg), cx| {
+                shell.checking_tool_updates = false;
+                shell.engine_status = engine;
+                shell.ffmpeg_status = ffmpeg;
+                shell.latest_tool_versions = versions;
+
+                let updates_count = [
+                    (
+                        shell.engine_status.ytdlp_version.as_deref(),
+                        shell.latest_tool_versions.get(&ManagedToolId::YtDlp).map(String::as_str),
+                        shell.engine_status.ytdlp_path.is_some(),
+                    ),
+                    (
+                        shell.ffmpeg_status.version.as_deref(),
+                        shell.latest_tool_versions.get(&ManagedToolId::Ffmpeg).map(String::as_str),
+                        shell.ffmpeg_status.path.is_some(),
+                    ),
+                    (
+                        shell.engine_status.deno_version.as_deref(),
+                        shell.latest_tool_versions.get(&ManagedToolId::Deno).map(String::as_str),
+                        shell.engine_status.deno_path.is_some(),
+                    ),
+                    (
+                        shell.engine_status.botguard_version.as_deref(),
+                        shell.latest_tool_versions.get(&ManagedToolId::BotGuard).map(String::as_str),
+                        shell.engine_status.botguard_path.is_some(),
+                    ),
+                ]
+                .into_iter()
+                .filter(|(local, remote, installed)| {
+                    *installed
+                        && matches!(
+                            (local, remote),
+                            (Some(l), Some(r)) if !core_youtube::versions_match(l, r) && !r.starts_with(l)
+                        )
+                })
+                .count();
+
+                let msg = if updates_count == 0 {
+                    "Checked versions: installed libraries are up to date".to_string()
+                } else if updates_count == 1 {
+                    "1 library update available".to_string()
+                } else {
+                    format!("{updates_count} library updates available")
+                };
+                eprintln!("[MediaHub] {msg} (latest={:?})", shell.latest_tool_versions);
+                shell.push_auto_toast(msg, ToastKind::Info, cx);
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn refresh_engine_status(&mut self, cx: &mut Context<Self>) {
+        let yt = YouTubeGlobal::global(cx);
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move {
+                tokio::join!(
+                    yt.engine_status(),
+                    core_downloader::inspect_ffmpeg_status(),
+                )
+            },
+            |shell, (engine, ffmpeg), cx| {
+                shell.engine_status = engine;
+                shell.ffmpeg_status = ffmpeg;
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn install_or_update_tool(&mut self, tool: ManagedToolId, cx: &mut Context<Self>) {
+        if self.is_tool_busy(tool) || self.batch_updating_tools {
+            return;
+        }
+
+        self.tool_progress.insert(
+            tool,
+            ToolProgressEvent {
+                tool,
+                stage: ToolUpdateStage::CheckingVersion,
+            },
+        );
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded::<ToolProgressEvent>(32);
+        cx.spawn(async move |weak_shell, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let updated = weak_shell.update(cx, |shell, cx| {
+                    shell.tool_progress.insert(ev.tool, ev);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let yt = YouTubeGlobal::global(cx);
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move {
+                match tool {
+                    ManagedToolId::Ffmpeg => {
+                        let res = core_downloader::install_or_update_ffmpeg_with_progress(Some(tx)).await;
+                        let engine = yt.engine_status().await;
+                        res.map(|ffmpeg| (engine, ffmpeg))
+                    }
+                    other => {
+                        let res = yt.install_or_update_tool(other, Some(tx)).await;
+                        let ffmpeg = core_downloader::inspect_ffmpeg_status().await;
+                        res.map(|engine| (engine, ffmpeg))
+                    }
+                }
+            },
+            move |shell, result, cx| {
+                match result {
+                    Ok((engine, ffmpeg)) => {
+                        shell.engine_status = engine;
+                        shell.ffmpeg_status = ffmpeg;
+                        let is_up_to_date = matches!(
+                            shell.tool_progress.get(&tool).map(|e| &e.stage),
+                            Some(ToolUpdateStage::UpToDate { .. })
+                        );
+                        let ver = match tool {
+                            ManagedToolId::YtDlp => shell.engine_status.ytdlp_version.clone(),
+                            ManagedToolId::Ffmpeg => shell.ffmpeg_status.version.clone(),
+                            ManagedToolId::Deno => shell.engine_status.deno_version.clone(),
+                            ManagedToolId::BotGuard => shell.engine_status.botguard_version.clone(),
+                        }
+                        .unwrap_or_else(|| "ready".to_string());
+
+                        let msg = if is_up_to_date {
+                            format!("{} is already up to date ({ver})", tool.display_name())
+                        } else {
+                            format!("{} ready ({ver})", tool.display_name())
+                        };
+                        eprintln!("[MediaHub] {msg}");
+                        shell.push_auto_toast(msg, ToastKind::Success, cx);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[MediaHub] Failed to update {}: {err}",
+                            tool.display_name()
+                        );
+                        shell.push_auto_toast(
+                            format!("Failed to update {}: {err}", tool.display_name()),
+                            ToastKind::Warning,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn install_missing_or_update_all_tools(&mut self, cx: &mut Context<Self>) {
+        if self.any_tool_busy() {
+            return;
+        }
+
+        let missing: Vec<ManagedToolId> = [
+            (
+                ManagedToolId::YtDlp,
+                self.engine_status.ytdlp_path.is_some(),
+            ),
+            (ManagedToolId::Ffmpeg, self.ffmpeg_status.path.is_some()),
+            (ManagedToolId::Deno, self.engine_status.deno_path.is_some()),
+            (
+                ManagedToolId::BotGuard,
+                self.engine_status.botguard_path.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(id, present)| (!present).then_some(id))
+        .collect();
+
+        let targets = if missing.is_empty() {
+            ManagedToolId::ALL.to_vec()
+        } else {
+            missing
+        };
+
+        self.batch_updating_tools = true;
+        for &tool in &targets {
+            self.tool_progress.insert(
+                tool,
+                ToolProgressEvent {
+                    tool,
+                    stage: ToolUpdateStage::CheckingVersion,
+                },
+            );
+        }
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded::<ToolProgressEvent>(64);
+        cx.spawn(async move |weak_shell, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let updated = weak_shell.update(cx, |shell, cx| {
+                    shell.tool_progress.insert(ev.tool, ev);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let yt = YouTubeGlobal::global(cx);
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move {
+                let mut errors: Vec<String> = Vec::new();
+                for tool in targets {
+                    let res = match tool {
+                        ManagedToolId::Ffmpeg => {
+                            core_downloader::install_or_update_ffmpeg_with_progress(Some(tx.clone()))
+                                .await
+                                .map(|_| ())
+                        }
+                        other => yt
+                            .install_or_update_tool(other, Some(tx.clone()))
+                            .await
+                            .map(|_| ()),
+                    };
+                    if let Err(err) = res {
+                        errors.push(format!("{}: {err}", tool.display_name()));
+                    }
+                }
+                let (engine, ffmpeg) = tokio::join!(
+                    yt.engine_status(),
+                    core_downloader::inspect_ffmpeg_status(),
+                );
+                (engine, ffmpeg, errors)
+            },
+            |shell, (engine, ffmpeg, errors), cx| {
+                shell.batch_updating_tools = false;
+                shell.engine_status = engine;
+                shell.ffmpeg_status = ffmpeg;
+                if errors.is_empty() {
+                    eprintln!("[MediaHub] Batch library update completed: all libraries ready");
+                    shell.push_auto_toast(
+                        "All runtime libraries are ready".to_string(),
+                        ToastKind::Success,
+                        cx,
+                    );
+                } else {
+                    eprintln!(
+                        "[MediaHub] Batch library update finished with errors: {}",
+                        errors.join("; ")
+                    );
+                    shell.push_auto_toast(
+                        format!("Some library updates failed: {}", errors.join("; ")),
+                        ToastKind::Warning,
+                        cx,
+                    );
+                }
+                cx.notify();
+            },
+        );
     }
 
     pub fn settings_snapshot(&self, cx: &App) -> AppSettings {
@@ -164,6 +761,12 @@ impl AppShell {
 
         self.settings
             .update(cx, |store, cx| store.update_settings(sanitized.clone(), cx));
+        DownloadGlobal::global(cx).update_limits(
+            sanitized.max_concurrent_downloads,
+            sanitized.max_threads_per_download,
+            sanitized.auto_mux_ffmpeg,
+        );
+        YouTubeGlobal::global(cx).set_ytdlp_fallback_enabled(sanitized.enable_ytdlp_fallback);
 
         let storage = StorageGlobal::global(cx);
         TokioBridge::spawn_for_entity(
@@ -192,7 +795,7 @@ impl AppShell {
         self.mutate_and_save_settings(|s| s.dark_mode = dark_mode, "Settings saved", cx);
     }
 
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         let next_dark = !self.settings.read(cx).settings.dark_mode;
         self.apply_dark_mode(next_dark, cx);
     }
@@ -240,6 +843,11 @@ impl AppShell {
                     shell
                         .download_dir_input
                         .update(cx, |input, cx| input.set_value(dl_dir, cx));
+                    DownloadGlobal::global(cx).update_limits(
+                        defaults.max_concurrent_downloads,
+                        defaults.max_threads_per_download,
+                        defaults.auto_mux_ffmpeg,
+                    );
                     shell
                         .settings
                         .update(cx, |store, cx| store.update_settings(defaults, cx));
@@ -252,32 +860,273 @@ impl AppShell {
         );
     }
 
-    // --- Downloads / Library / History Persistence Helpers ---
+    // --- Live Downloads / Library / History Persistence Helpers (Phase 4) ---
 
-    fn enqueue_persisted_download(
-        &mut self,
-        title: String,
-        source_url: String,
-        format_label: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.enqueue_persisted_download_with_streams(
-            title,
-            source_url,
+    pub(crate) fn enqueue_detected_media(&mut self, media: &DetectedMedia, cx: &mut Context<Self>) {
+        let ext = match media.media_type {
+            DetectedMediaType::Hls | DetectedMediaType::Mp4 | DetectedMediaType::Dash => "mp4",
+            DetectedMediaType::Audio => "m4a",
+        };
+        let is_audio = matches!(media.media_type, DetectedMediaType::Audio);
+        let format_label = format!(
+            "{} · {}",
+            media.media_type.badge(),
+            media.quality_hint.as_deref().unwrap_or("Auto")
+        );
+        self.enqueue_live_download(
+            media.title_hint.clone(),
+            "",
+            media.url.clone(),
             format_label,
-            "best",
-            "mp4",
+            media.quality_hint.as_deref().unwrap_or("best"),
+            ext,
+            media.size_bytes,
+            if is_audio { None } else { Some(media.url.clone()) },
+            if is_audio { Some(media.url.clone()) } else { None },
+            media.headers.clone(),
+            media.cookies.clone(),
             None,
-            None,
-            None,
+            is_audio,
+            false,
+            Some(media.media_type),
             cx,
         );
     }
 
+    pub(crate) fn play_detected_media(&mut self, media: &DetectedMedia, cx: &mut Context<Self>) {
+        self.player.update(cx, |p, cx| p.play_detected_media(media, cx));
+        self.nav.update(cx, |nav, cx| {
+            nav.navigate(AppRoute::Watch("direct-media".to_string()), cx);
+        });
+    }
+
+    fn start_browser_ipc_loop(
+        &mut self,
+        rx: async_channel::Receiver<BrowserIpcEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |weak_shell, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let res = weak_shell.update(cx, |shell, cx| {
+                    let is_media = shell.browser.update(cx, |b, cx| {
+                        b.ingest_ipc(&ev.tab_id, &ev.payload, cx)
+                    });
+                    if !is_media {
+                        let active_url = {
+                            let b = shell.browser.read(cx);
+                            if b.active_tab_id == ev.tab_id {
+                                b.active_tab().map(|t| t.url.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(u) = active_url {
+                            let shown = if u == "about:blank" { String::new() } else { u };
+                            if shell.browser_addr_input.read(cx).value() != shown {
+                                shell.browser_addr_input.update(cx, |inp, cx| inp.set_value(shown, cx));
+                            }
+                        }
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn browser_open_url(&mut self, url: &str, new_tab: bool, cx: &mut Context<Self>) {
+        let tab_id = if new_tab {
+            self.browser
+                .update(cx, |b, cx| b.new_tab(Some(url.to_string()), cx))
+        } else {
+            let norm = self
+                .browser
+                .update(cx, |b, cx| b.navigate_active(url, cx));
+            let active_id = self.browser.read(cx).active_tab_id.clone();
+            if let Ok(mut host) = self.browser_host.try_borrow_mut() {
+                host.navigate(&active_id, &norm);
+            }
+            active_id
+        };
+        let active_url = self
+            .browser
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let shown = if active_url == "about:blank" {
+            String::new()
+        } else {
+            active_url
+        };
+        self.browser_addr_input
+            .update(cx, |inp, cx| inp.set_value(shown, cx));
+    }
+
+    pub(crate) fn browser_navigate_active(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let norm = self.browser.update(cx, |b, cx| b.navigate_active(raw, cx));
+        let active_id = self.browser.read(cx).active_tab_id.clone();
+        if let Ok(mut host) = self.browser_host.try_borrow_mut() {
+            host.navigate(&active_id, &norm);
+        }
+        let shown = if norm == "about:blank" {
+            String::new()
+        } else {
+            norm
+        };
+        self.browser_addr_input
+            .update(cx, |inp, cx| inp.set_value(shown, cx));
+    }
+
+    pub(crate) fn browser_select_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        self.browser.update(cx, |b, cx| b.select_tab(tab_id, cx));
+        let active_url = self
+            .browser
+            .read(cx)
+            .active_tab()
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let shown = if active_url == "about:blank" {
+            String::new()
+        } else {
+            active_url
+        };
+        self.browser_addr_input
+            .update(cx, |inp, cx| inp.set_value(shown, cx));
+    }
+
+    pub(crate) fn browser_close_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(closed_id) = self.browser.update(cx, |b, cx| b.close_tab(tab_id, cx)) {
+            if let Ok(mut host) = self.browser_host.try_borrow_mut() {
+                host.close_tab(&closed_id);
+            }
+        }
+        let active_url = self
+            .browser
+            .read(cx)
+            .active_tab()
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let shown = if active_url == "about:blank" {
+            String::new()
+        } else {
+            active_url
+        };
+        self.browser_addr_input
+            .update(cx, |inp, cx| inp.set_value(shown, cx));
+    }
+
+    pub(crate) fn browser_go_back(&mut self, cx: &mut Context<Self>) {
+        let active_id = self.browser.read(cx).active_tab_id.clone();
+        if let Ok(mut host) = self.browser_host.try_borrow_mut() {
+            host.go_back(&active_id);
+        }
+    }
+
+    pub(crate) fn browser_go_forward(&mut self, cx: &mut Context<Self>) {
+        let active_id = self.browser.read(cx).active_tab_id.clone();
+        if let Ok(mut host) = self.browser_host.try_borrow_mut() {
+            host.go_forward(&active_id);
+        }
+    }
+
+    pub(crate) fn browser_reload(&mut self, cx: &mut Context<Self>) {
+        let (active_id, active_url) = {
+            let b = self.browser.read(cx);
+            (
+                b.active_tab_id.clone(),
+                b.active_tab().map(|t| t.url.clone()),
+            )
+        };
+        if let Ok(mut host) = self.browser_host.try_borrow_mut() {
+            host.reload(&active_id, active_url.as_deref());
+        }
+    }
+
+    pub(crate) fn extract_universal_url_into_picker(
+        &mut self,
+        url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let platform = detect_platform(&url);
+        let synthetic = VideoItem {
+            id: url.clone(),
+            title: format!("Extracting {} stream…", platform.label()),
+            channel_name: platform.label().to_string(),
+            channel_id: String::new(),
+            thumbnail_url: String::new(),
+            duration_secs: 0,
+            views_text: "Universal Extractor".to_string(),
+            published_text: String::new(),
+            source_url: url.clone(),
+            platform,
+        };
+        self.feed.update(cx, |feed, cx| {
+            feed.picker_video_id = Some(url.clone());
+            feed.picker_state = LoadState::Loading;
+            feed.picker_details = None;
+            cx.notify();
+        });
+        self.picker_title_input
+            .update(cx, |inp, cx| inp.set_value(synthetic.title.clone(), cx));
+        self.nav.update(cx, |nav, cx| {
+            nav.set_inspector(InspectorMode::FormatPicker(synthetic), cx);
+        });
+
+        let yt = YouTubeGlobal::global(cx);
+        let key = url.clone();
+        eprintln!("[MediaHub] Extracting universal URL via yt-dlp: {url}");
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move { yt.extract_universal_url(&url).await },
+            move |shell, result, cx| {
+                let mut picked_title = None;
+                let mut picked_fmt_id = None;
+                shell.feed.update(cx, |feed, cx| {
+                    if feed.picker_video_id.as_deref() != Some(key.as_str()) {
+                        return;
+                    }
+                    match result {
+                        Ok(details) => {
+                            eprintln!(
+                                "[MediaHub] Universal extraction ready for {key}: {} formats",
+                                details.formats.len()
+                            );
+                            picked_title = Some(details.item.title.clone());
+                            let pref_q = &shell.settings.read(cx).settings.default_video_quality;
+                            picked_fmt_id = pick_preferred_format(&details.formats, pref_q)
+                                .map(|f| f.format_id.clone());
+                            feed.picker_details = Some(details);
+                            feed.picker_state = LoadState::Loaded;
+                        }
+                        Err(err) => {
+                            eprintln!("[MediaHub] Universal extraction failed for {key}: {err}");
+                            feed.picker_state = LoadState::Error(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+                if let Some(title) = picked_title {
+                    shell
+                        .picker_title_input
+                        .update(cx, |inp, cx| inp.set_value(title, cx));
+                }
+                if let Some(fid) = picked_fmt_id {
+                    shell.selected_format_id = fid;
+                }
+            },
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn enqueue_persisted_download_with_streams(
+    pub(crate) fn enqueue_live_download(
         &mut self,
         title: String,
+        channel: &str,
         source_url: String,
         format_label: String,
         quality_token: &str,
@@ -285,12 +1134,19 @@ impl AppShell {
         total_bytes: Option<u64>,
         video_stream_url: Option<String>,
         audio_stream_url: Option<String>,
+        headers: Vec<(String, String)>,
+        cookies: Option<String>,
+        thumbnail_url: Option<String>,
+        is_audio_only: bool,
+        needs_muxing: bool,
+        media_type: Option<DetectedMediaType>,
         cx: &mut Context<Self>,
     ) {
         let settings = self.settings.read(cx).settings.clone();
         let task = self.downloads.update(cx, |store, cx| {
-            store.enqueue_task(
+            store.create_task(
                 title.clone(),
+                channel,
                 source_url,
                 format_label.clone(),
                 quality_token,
@@ -299,22 +1155,33 @@ impl AppShell {
                 total_bytes,
                 video_stream_url,
                 audio_stream_url,
+                headers,
+                cookies,
+                thumbnail_url,
+                is_audio_only,
+                needs_muxing,
+                media_type,
                 cx,
             )
         });
 
         let storage = StorageGlobal::global(cx);
+        let downloader = DownloadGlobal::global(cx);
         TokioBridge::spawn_for_entity(
             cx,
-            async move { storage.upsert_download(&task).await },
+            async move {
+                let enqueued = downloader.enqueue_task(task).await?;
+                storage.upsert_download(&enqueued).await?;
+                Ok::<(), anyhow::Error>(())
+            },
             move |shell, result, cx| match result {
                 Ok(()) => shell.push_auto_toast(
-                    format!("Queued & saved '{title}' ({format_label})"),
+                    format!("Started '{title}' ({format_label})"),
                     ToastKind::Success,
                     cx,
                 ),
                 Err(err) => shell.push_auto_toast(
-                    format!("DB error saving download: {err}"),
+                    format!("Failed to start download: {err}"),
                     ToastKind::Warning,
                     cx,
                 ),
@@ -328,63 +1195,135 @@ impl AppShell {
         }
         let settings = self.settings.read(cx).settings.clone();
         let quality = settings.default_video_quality.clone();
-        let fmt_label = format!("{quality} · MP4");
         let count = videos.len();
-        let mut tasks = Vec::with_capacity(count);
-
-        self.downloads.update(cx, |store, cx| {
-            for v in videos {
-                let task = store.enqueue_task(
-                    v.title,
-                    v.source_url,
-                    fmt_label.clone(),
-                    &quality,
-                    "mp4",
-                    &settings,
-                    None,
-                    None,
-                    None,
-                    cx,
-                );
-                tasks.push(task);
-            }
+        self.push_auto_toast(
+            format!("Resolving streams for {count} playlist video(s)..."),
+            ToastKind::Info,
+            cx,
+        );
+        self.nav.update(cx, |nav, cx| {
+            nav.set_inspector(InspectorMode::QuickQueue, cx);
         });
 
+        let yt = YouTubeGlobal::global(cx);
         let storage = StorageGlobal::global(cx);
+        let downloader = DownloadGlobal::global(cx);
+        let quality_for_task = quality.clone();
+
         TokioBridge::spawn_for_entity(
             cx,
             async move {
-                for t in &tasks {
-                    storage.upsert_download(t).await?;
+                let mut created = Vec::new();
+                for v in videos {
+                    let details = match yt.get_video_details(&v.id).await {
+                        Ok(d) => d,
+                        Err(_) => continue,
+                    };
+                    let fmt = pick_preferred_format(&details.formats, &quality_for_task);
+                    if let Some(f) = fmt {
+                        let ext = f.container.to_ascii_lowercase();
+                        let out_path = core_downloader::paths::resolve_output_path(
+                            &settings,
+                            &v.title,
+                            &v.channel_name,
+                            &f.label,
+                            &ext,
+                        )
+                        .to_string_lossy()
+                        .into_owned();
+                        let task = core_types::DownloadTask {
+                            id: Uuid::new_v4(),
+                            title: v.title.clone(),
+                            source_url: v.source_url.clone(),
+                            output_path: out_path,
+                            format_label: format!("{} · {}", f.label, f.container),
+                            status: DownloadStatus::Queued,
+                            bytes_downloaded: 0,
+                            total_bytes: f.filesize_bytes,
+                            speed_bytes_per_sec: 0,
+                            active_threads: 0,
+                            video_stream_url: f.video_url.clone(),
+                            audio_stream_url: f.audio_url.clone(),
+                            headers: f.headers.clone(),
+                            cookies: None,
+                            thumbnail_url: Some(v.thumbnail_url.clone()),
+                            is_audio_only: f.is_audio_only,
+                            needs_muxing: f.needs_muxing,
+                            media_type: f.media_type.or(Some(DetectedMediaType::Mp4)),
+                        };
+                        if let Ok(enqueued) = downloader.enqueue_task(task).await {
+                            let _ = storage.upsert_download(&enqueued).await;
+                            created.push(enqueued);
+                        }
+                    }
                 }
-                Ok::<usize, anyhow::Error>(tasks.len())
+                created
             },
-            move |shell, result, cx| match result {
-                Ok(n) => {
+            move |shell, tasks, cx| {
+                let n = tasks.len();
+                if n > 0 {
+                    shell.downloads.update(cx, |store, cx| {
+                        for t in tasks.into_iter().rev() {
+                            store.tasks.insert(0, t);
+                        }
+                        cx.notify();
+                    });
                     shell.push_auto_toast(
-                        format!("Queued {n} playlist videos ({quality})"),
+                        format!("Queued {n} playlist video(s) ({quality})"),
                         ToastKind::Success,
                         cx,
                     );
-                    shell.nav.update(cx, |nav, cx| {
-                        nav.set_inspector(InspectorMode::QuickQueue, cx);
-                    });
+                } else {
+                    shell.push_auto_toast(
+                        "Could not resolve downloadable streams for playlist",
+                        ToastKind::Warning,
+                        cx,
+                    );
                 }
-                Err(err) => shell.push_auto_toast(
-                    format!("Playlist queue error: {err}"),
-                    ToastKind::Warning,
-                    cx,
-                ),
             },
         );
     }
 
-    fn delete_persisted_download(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub fn pause_download(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let downloader = DownloadGlobal::global(cx);
+        TokioBridge::spawn_detached(cx, async move {
+            let _ = downloader.pause(id).await;
+        });
+    }
+
+    pub fn resume_download(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let downloader = DownloadGlobal::global(cx);
+        TokioBridge::spawn_detached(cx, async move {
+            let _ = downloader.resume(id).await;
+        });
+    }
+
+    pub fn pause_all_downloads(&mut self, cx: &mut Context<Self>) {
+        let downloader = DownloadGlobal::global(cx);
+        TokioBridge::spawn_detached(cx, async move {
+            downloader.pause_all().await;
+        });
+        self.push_auto_toast("Paused active downloads", ToastKind::Info, cx);
+    }
+
+    pub fn resume_all_downloads(&mut self, cx: &mut Context<Self>) {
+        let downloader = DownloadGlobal::global(cx);
+        TokioBridge::spawn_detached(cx, async move {
+            downloader.resume_all().await;
+        });
+        self.push_auto_toast("Resumed paused downloads", ToastKind::Info, cx);
+    }
+
+    pub fn delete_persisted_download(&mut self, id: Uuid, cx: &mut Context<Self>) {
         self.downloads.update(cx, |store, cx| store.remove_task(id, cx));
         let storage = StorageGlobal::global(cx);
+        let downloader = DownloadGlobal::global(cx);
         TokioBridge::spawn_for_entity(
             cx,
-            async move { storage.delete_download(id).await },
+            async move {
+                let _ = downloader.cancel(id, true).await;
+                storage.delete_download(id).await
+            },
             |shell, result, cx| match result {
                 Ok(()) => shell.push_auto_toast("Download removed", ToastKind::Info, cx),
                 Err(err) => {
@@ -394,15 +1333,40 @@ impl AppShell {
         );
     }
 
-    fn toggle_pause_persisted_download(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if let Some(updated) = self
-            .downloads
-            .update(cx, |store, cx| store.toggle_pause(id, cx))
-        {
-            let storage = StorageGlobal::global(cx);
-            TokioBridge::spawn_detached(cx, async move {
-                let _ = storage.upsert_download(&updated).await;
-            });
+    pub fn open_local_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !Path::new(path).exists() {
+            self.push_auto_toast("File no longer exists on disk", ToastKind::Warning, cx);
+            return;
+        }
+        if let Err(err) = open::that(path) {
+            self.push_auto_toast(format!("Could not open file: {err}"), ToastKind::Warning, cx);
+        }
+    }
+
+    pub fn reveal_in_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        let target = Path::new(path)
+            .parent()
+            .filter(|p| p.exists())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(&self.settings.read(cx).settings.download_dir));
+        if let Err(err) = open::that(&target) {
+            self.push_auto_toast(
+                format!("Could not open folder: {err}"),
+                ToastKind::Warning,
+                cx,
+            );
+        }
+    }
+
+    pub fn open_downloads_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = self.settings.read(cx).settings.download_dir.clone();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Err(err) = open::that(&dir) {
+            self.push_auto_toast(
+                format!("Could not open Downloads folder: {err}"),
+                ToastKind::Warning,
+                cx,
+            );
         }
     }
 
@@ -548,7 +1512,7 @@ impl AppShell {
         }
     }
 
-    fn toggle_subscription(&mut self, video: &VideoItem, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_subscription(&mut self, video: &VideoItem, cx: &mut Context<Self>) {
         let already = self.library.read(cx).is_subscribed(&video.channel_id);
         let storage = StorageGlobal::global(cx);
 
@@ -620,28 +1584,97 @@ impl AppShell {
         self.feed.update(cx, |feed, cx| {
             feed.category = category;
             feed.home_state = LoadState::Loading;
+            feed.home_next_cursor = None;
+            feed.home_loading_more = false;
             if force {
                 feed.home_videos.clear();
             }
             cx.notify();
         });
 
+        eprintln!("[MediaHub] Loading Home feed: category={category:?}, force={force}");
         let yt = YouTubeGlobal::global(cx);
         TokioBridge::spawn_for_entity(
             cx,
-            async move { yt.fetch_feed(category).await },
+            async move { yt.fetch_feed_paged(category).await },
             move |shell, result, cx| {
                 shell.feed.update(cx, |feed, cx| {
                     if feed.category != category {
                         return;
                     }
                     match result {
-                        Ok(videos) => {
-                            feed.home_videos = videos;
+                        Ok(paged) => {
+                            eprintln!(
+                                "[MediaHub] Home feed {category:?} loaded: {} videos (has_more={})",
+                                paged.items.len(),
+                                paged.next_cursor.is_some()
+                            );
+                            feed.home_videos = paged.items;
+                            feed.home_next_cursor = paged.next_cursor;
                             feed.home_state = LoadState::Loaded;
                         }
                         Err(err) => {
+                            eprintln!("[MediaHub] Home feed {category:?} failed: {err}");
                             feed.home_state = LoadState::Error(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    pub fn load_more_home(&mut self, cx: &mut Context<Self>) {
+        let (category, cursor) = {
+            let feed = self.feed.read(cx);
+            if feed.home_loading_more || !matches!(feed.home_state, LoadState::Loaded) {
+                return;
+            }
+            let Some(cursor) = feed.home_next_cursor.clone() else {
+                return;
+            };
+            (feed.category, cursor)
+        };
+
+        self.feed.update(cx, |feed, cx| {
+            feed.home_loading_more = true;
+            cx.notify();
+        });
+
+        let yt = YouTubeGlobal::global(cx);
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move { yt.continue_videos(cursor).await },
+            move |shell, result, cx| {
+                shell.feed.update(cx, |feed, cx| {
+                    if feed.category != category {
+                        return;
+                    }
+                    feed.home_loading_more = false;
+                    match result {
+                        Ok(paged) => {
+                            let existing: std::collections::HashSet<String> =
+                                feed.home_videos.iter().map(|v| v.id.clone()).collect();
+                            let mut added = 0usize;
+                            for v in paged.items {
+                                if !existing.contains(&v.id) {
+                                    feed.home_videos.push(v);
+                                    added += 1;
+                                }
+                            }
+                            feed.home_next_cursor = if added == 0 && paged.next_cursor.is_none() {
+                                None
+                            } else {
+                                paged.next_cursor
+                            };
+                            eprintln!(
+                                "[MediaHub] Home {category:?} loaded +{added} videos (total={}, has_more={})",
+                                feed.home_videos.len(),
+                                feed.home_next_cursor.is_some()
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!("[MediaHub] Home {category:?} load more failed: {err}");
                         }
                     }
                     cx.notify();
@@ -677,26 +1710,84 @@ impl AppShell {
             feed.search_filter = filter;
             feed.search_state = LoadState::Loading;
             feed.search_results.clear();
+            feed.search_next_cursor = None;
+            feed.search_loading_more = false;
             cx.notify();
         });
 
+        eprintln!("[MediaHub] Searching YouTube: query={trimmed:?}, filter={filter:?}");
         let yt = YouTubeGlobal::global(cx);
         let q_for_task = trimmed.clone();
         TokioBridge::spawn_for_entity(
             cx,
-            async move { yt.search(&q_for_task, filter).await },
+            async move { yt.search_paged(&q_for_task, filter).await },
             move |shell, result, cx| {
                 shell.feed.update(cx, |feed, cx| {
                     if feed.search_query != trimmed || feed.search_filter != filter {
                         return;
                     }
                     match result {
-                        Ok(items) => {
-                            feed.search_results = items;
+                        Ok(paged) => {
+                            eprintln!(
+                                "[MediaHub] Search {trimmed:?} returned {} results (has_more={})",
+                                paged.items.len(),
+                                paged.next_cursor.is_some()
+                            );
+                            feed.search_results = paged.items;
+                            feed.search_next_cursor = paged.next_cursor;
                             feed.search_state = LoadState::Loaded;
                         }
                         Err(err) => {
+                            eprintln!("[MediaHub] Search {trimmed:?} failed: {err}");
                             feed.search_state = LoadState::Error(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    pub fn load_more_search(&mut self, cx: &mut Context<Self>) {
+        let (query, filter, cursor) = {
+            let feed = self.feed.read(cx);
+            if feed.search_loading_more || !matches!(feed.search_state, LoadState::Loaded) {
+                return;
+            }
+            let Some(cursor) = feed.search_next_cursor.clone() else {
+                return;
+            };
+            (feed.search_query.clone(), feed.search_filter, cursor)
+        };
+
+        self.feed.update(cx, |feed, cx| {
+            feed.search_loading_more = true;
+            cx.notify();
+        });
+
+        let yt = YouTubeGlobal::global(cx);
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move { yt.continue_search(cursor, filter).await },
+            move |shell, result, cx| {
+                shell.feed.update(cx, |feed, cx| {
+                    if feed.search_query != query || feed.search_filter != filter {
+                        return;
+                    }
+                    feed.search_loading_more = false;
+                    match result {
+                        Ok(paged) => {
+                            let added = paged.items.len();
+                            feed.search_results.extend(paged.items);
+                            feed.search_next_cursor = paged.next_cursor;
+                            eprintln!(
+                                "[MediaHub] Search {query:?} loaded +{added} results (total={}, has_more={})",
+                                feed.search_results.len(),
+                                feed.search_next_cursor.is_some()
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!("[MediaHub] Search {query:?} load more failed: {err}");
                         }
                     }
                     cx.notify();
@@ -730,26 +1821,95 @@ impl AppShell {
             feed.channel_id = Some(channel_id.clone());
             feed.channel_state = LoadState::Loading;
             feed.channel_page = None;
+            feed.channel_next_cursor = None;
+            feed.channel_loading_more = false;
             cx.notify();
         });
 
+        eprintln!("[MediaHub] Loading channel: {channel_id}");
         let yt = YouTubeGlobal::global(cx);
         let cid_task = channel_id.clone();
         TokioBridge::spawn_for_entity(
             cx,
-            async move { yt.get_channel(&cid_task).await },
+            async move { yt.get_channel_paged(&cid_task).await },
             move |shell, result, cx| {
                 shell.feed.update(cx, |feed, cx| {
                     if feed.channel_id.as_deref() != Some(channel_id.as_str()) {
                         return;
                     }
                     match result {
-                        Ok(page) => {
+                        Ok((page, next_cursor)) => {
+                            eprintln!(
+                                "[MediaHub] Channel {channel_id} loaded ({} videos, has_more={})",
+                                page.videos.len(),
+                                next_cursor.is_some()
+                            );
                             feed.channel_page = Some(page);
+                            feed.channel_next_cursor = next_cursor;
                             feed.channel_state = LoadState::Loaded;
                         }
                         Err(err) => {
+                            eprintln!("[MediaHub] Channel {channel_id} failed: {err}");
                             feed.channel_state = LoadState::Error(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    pub fn load_more_channel(&mut self, cx: &mut Context<Self>) {
+        let (channel_id, cursor) = {
+            let feed = self.feed.read(cx);
+            if feed.channel_loading_more || !matches!(feed.channel_state, LoadState::Loaded) {
+                return;
+            }
+            let (Some(cid), Some(cursor)) =
+                (feed.channel_id.clone(), feed.channel_next_cursor.clone())
+            else {
+                return;
+            };
+            (cid, cursor)
+        };
+
+        self.feed.update(cx, |feed, cx| {
+            feed.channel_loading_more = true;
+            cx.notify();
+        });
+
+        let yt = YouTubeGlobal::global(cx);
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move { yt.continue_videos(cursor).await },
+            move |shell, result, cx| {
+                shell.feed.update(cx, |feed, cx| {
+                    if feed.channel_id.as_deref() != Some(channel_id.as_str()) {
+                        return;
+                    }
+                    feed.channel_loading_more = false;
+                    match result {
+                        Ok(paged) => {
+                            if let Some(ref mut page) = feed.channel_page {
+                                let existing: std::collections::HashSet<String> =
+                                    page.videos.iter().map(|v| v.id.clone()).collect();
+                                let mut added = 0usize;
+                                for v in paged.items {
+                                    if !existing.contains(&v.id) {
+                                        page.videos.push(v);
+                                        added += 1;
+                                    }
+                                }
+                                feed.channel_next_cursor = paged.next_cursor;
+                                eprintln!(
+                                    "[MediaHub] Channel {channel_id} loaded +{added} videos (total={}, has_more={})",
+                                    page.videos.len(),
+                                    feed.channel_next_cursor.is_some()
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[MediaHub] Channel {channel_id} load more failed: {err}");
                         }
                     }
                     cx.notify();
@@ -783,26 +1943,95 @@ impl AppShell {
             feed.playlist_id = Some(playlist_id.clone());
             feed.playlist_state = LoadState::Loading;
             feed.playlist_page = None;
+            feed.playlist_next_cursor = None;
+            feed.playlist_loading_more = false;
             cx.notify();
         });
 
+        eprintln!("[MediaHub] Loading playlist: {playlist_id}");
         let yt = YouTubeGlobal::global(cx);
         let pid_task = playlist_id.clone();
         TokioBridge::spawn_for_entity(
             cx,
-            async move { yt.get_playlist(&pid_task).await },
+            async move { yt.get_playlist_paged(&pid_task).await },
             move |shell, result, cx| {
                 shell.feed.update(cx, |feed, cx| {
                     if feed.playlist_id.as_deref() != Some(playlist_id.as_str()) {
                         return;
                     }
                     match result {
-                        Ok(page) => {
+                        Ok((page, next_cursor)) => {
+                            eprintln!(
+                                "[MediaHub] Playlist {playlist_id} loaded ({} videos, has_more={})",
+                                page.videos.len(),
+                                next_cursor.is_some()
+                            );
                             feed.playlist_page = Some(page);
+                            feed.playlist_next_cursor = next_cursor;
                             feed.playlist_state = LoadState::Loaded;
                         }
                         Err(err) => {
+                            eprintln!("[MediaHub] Playlist {playlist_id} failed: {err}");
                             feed.playlist_state = LoadState::Error(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    pub fn load_more_playlist(&mut self, cx: &mut Context<Self>) {
+        let (playlist_id, cursor) = {
+            let feed = self.feed.read(cx);
+            if feed.playlist_loading_more || !matches!(feed.playlist_state, LoadState::Loaded) {
+                return;
+            }
+            let (Some(pid), Some(cursor)) =
+                (feed.playlist_id.clone(), feed.playlist_next_cursor.clone())
+            else {
+                return;
+            };
+            (pid, cursor)
+        };
+
+        self.feed.update(cx, |feed, cx| {
+            feed.playlist_loading_more = true;
+            cx.notify();
+        });
+
+        let yt = YouTubeGlobal::global(cx);
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move { yt.continue_videos(cursor).await },
+            move |shell, result, cx| {
+                shell.feed.update(cx, |feed, cx| {
+                    if feed.playlist_id.as_deref() != Some(playlist_id.as_str()) {
+                        return;
+                    }
+                    feed.playlist_loading_more = false;
+                    match result {
+                        Ok(paged) => {
+                            if let Some(ref mut page) = feed.playlist_page {
+                                let existing: std::collections::HashSet<String> =
+                                    page.videos.iter().map(|v| v.id.clone()).collect();
+                                let mut added = 0usize;
+                                for v in paged.items {
+                                    if !existing.contains(&v.id) {
+                                        page.videos.push(v);
+                                        added += 1;
+                                    }
+                                }
+                                feed.playlist_next_cursor = paged.next_cursor;
+                                eprintln!(
+                                    "[MediaHub] Playlist {playlist_id} loaded +{added} videos (total={}, has_more={})",
+                                    page.videos.len(),
+                                    feed.playlist_next_cursor.is_some()
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[MediaHub] Playlist {playlist_id} load more failed: {err}");
                         }
                     }
                     cx.notify();
@@ -829,27 +2058,41 @@ impl AppShell {
             cx.notify();
         });
 
+        eprintln!("[MediaHub] Fetching video details & streams: {video_id}");
         let yt = YouTubeGlobal::global(cx);
         let vid_task = video_id.clone();
         TokioBridge::spawn_for_entity(
             cx,
             async move { yt.get_video_details(&vid_task).await },
             move |shell, result, cx| {
+                let mut loaded_details = None;
                 shell.feed.update(cx, |feed, cx| {
                     if feed.watch_video_id.as_deref() != Some(video_id.as_str()) {
                         return;
                     }
                     match result {
                         Ok(details) => {
+                            eprintln!(
+                                "[MediaHub] Watch details ready for {video_id} ({} formats)",
+                                details.formats.len()
+                            );
+                            loaded_details = Some(details.clone());
                             feed.watch_details = Some(details);
                             feed.watch_state = LoadState::Loaded;
                         }
                         Err(err) => {
+                            eprintln!("[MediaHub] Watch details failed for {video_id}: {err}");
                             feed.watch_state = LoadState::Error(err.to_string());
                         }
                     }
                     cx.notify();
                 });
+                if let Some(details) = loaded_details {
+                    let pref_q = shell.settings.read(cx).settings.default_video_quality.clone();
+                    shell.player.update(cx, |p, cx| {
+                        p.play_youtube_details(&details, &pref_q, cx);
+                    });
+                }
             },
         );
     }
@@ -921,7 +2164,7 @@ impl AppShell {
 
     // --- Routing & Playback Helpers ---
 
-    fn route_raw_input(&mut self, raw: &str, cx: &mut Context<Self>) {
+    pub(crate) fn route_raw_input(&mut self, raw: &str, cx: &mut Context<Self>) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return;
@@ -988,16 +2231,30 @@ impl AppShell {
                 );
             }
             RouteAction::OpenInBrowserSniffer(url) => {
+                let platform = detect_platform(&url);
+                self.browser_open_url(&url, false, cx);
                 self.nav.update(cx, |nav, cx| {
-                    nav.browser_url = url;
+                    nav.browser_url = url.clone();
                     nav.navigate(AppRoute::Browser, cx);
                     nav.set_inspector(InspectorMode::MediaSniffer, cx);
                 });
-                self.push_auto_toast(
-                    "Opened in Universal Browser with Media Sniffer",
-                    ToastKind::Info,
-                    cx,
-                );
+                if platform != MediaPlatform::Generic {
+                    self.extract_universal_url_into_picker(url, cx);
+                    self.push_auto_toast(
+                        format!(
+                            "Opened {} in Browser & started universal extraction",
+                            platform.label()
+                        ),
+                        ToastKind::Info,
+                        cx,
+                    );
+                } else {
+                    self.push_auto_toast(
+                        "Opened in Universal Browser with Media Sniffer",
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
             }
             RouteAction::SearchYouTube(query) => {
                 self.nav.update(cx, |nav, cx| {
@@ -1033,21 +2290,60 @@ impl AppShell {
         let settings = self.settings.read(cx).settings.clone();
         if settings.one_click_download {
             let quality = settings.default_video_quality.clone();
-            let fmt = format!("{quality} · MP4");
-            self.enqueue_persisted_download_with_streams(
-                video.title,
-                video.source_url,
-                fmt,
-                &quality,
-                "mp4",
-                None,
-                None,
-                None,
+            let title_preview = video.title.clone();
+            self.push_auto_toast(
+                format!("Resolving {quality} stream for '{title_preview}'..."),
+                ToastKind::Info,
                 cx,
             );
             self.nav.update(cx, |nav, cx| {
                 nav.set_inspector(InspectorMode::QuickQueue, cx);
             });
+
+            let yt = YouTubeGlobal::global(cx);
+            let vid = video.clone();
+            TokioBridge::spawn_for_entity(
+                cx,
+                async move { yt.get_video_details(&vid.id).await },
+                move |shell, result, cx| match result {
+                    Ok(details) => {
+                        if let Some(f) = pick_preferred_format(&details.formats, &quality) {
+                            let ext = f.container.to_ascii_lowercase();
+                            shell.enqueue_live_download(
+                                details.item.title,
+                                &details.item.channel_name,
+                                details.item.source_url,
+                                format!("{} · {}", f.label, f.container),
+                                &f.label,
+                                &ext,
+                                f.filesize_bytes,
+                                f.video_url.clone(),
+                                f.audio_url.clone(),
+                                f.headers.clone(),
+                                None,
+                                Some(details.item.thumbnail_url),
+                                f.is_audio_only,
+                                f.needs_muxing,
+                                Some(DetectedMediaType::Mp4),
+                                cx,
+                            );
+                        } else {
+                            shell.push_auto_toast(
+                                "No downloadable stream formats found",
+                                ToastKind::Warning,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        shell.push_auto_toast(
+                            format!("Stream lookup failed: {err}"),
+                            ToastKind::Warning,
+                            cx,
+                        );
+                    }
+                },
+            );
         } else {
             self.open_format_picker(video, cx);
         }
@@ -1067,13 +2363,14 @@ impl AppShell {
         }
     }
 
-    fn trigger_quick_paste(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_quick_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let trimmed = clip.trim().to_string();
             if !trimmed.is_empty() {
                 self.omni_input
-                    .update(cx, |input, cx| input.set_value(trimmed.clone(), cx));
-                self.route_raw_input(&trimmed, cx);
+                    .update(cx, |input, cx| input.set_value(trimmed, cx));
+                let focus_handle = self.omni_input.read(cx).focus_handle(cx);
+                window.focus(&focus_handle, cx);
                 return;
             }
         }
@@ -1109,6 +2406,97 @@ impl AppShell {
         );
     }
 
+    pub fn run_doctor(&mut self, cx: &mut Context<Self>) {
+        if self.doctor_running {
+            return;
+        }
+        self.doctor_running = true;
+        cx.notify();
+
+        let storage = StorageGlobal::global(cx);
+        let youtube = YouTubeGlobal::global(cx);
+        let settings = self.settings_snapshot(cx);
+
+        TokioBridge::spawn_for_entity(
+            cx,
+            crate::doctor::run_doctor_checks(storage, youtube, settings),
+            |shell, report, cx| {
+                let kind = match report.overall_status() {
+                    DoctorSeverity::Pass => ToastKind::Success,
+                    DoctorSeverity::Warn => ToastKind::Info,
+                    DoctorSeverity::Fail => ToastKind::Warning,
+                };
+                let summary = format!(
+                    "Doctor: {} passed, {} warning(s), {} failed",
+                    report.pass_count, report.warn_count, report.fail_count
+                );
+                shell.doctor_running = false;
+                shell.doctor_report = Some(report);
+                shell.push_auto_toast(summary, kind, cx);
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn apply_doctor_fix(&mut self, action: DoctorFixAction, cx: &mut Context<Self>) {
+        eprintln!("[doctor] Applying remediation action: {action:?}");
+        match action {
+            DoctorFixAction::None => {}
+            DoctorFixAction::InstallTool(tool) => {
+                self.install_or_update_tool(tool, cx);
+            }
+            DoctorFixAction::CreateDownloadDir => {
+                let dir = self.settings_snapshot(cx).download_dir;
+                TokioBridge::spawn_for_entity(
+                    cx,
+                    async move { tokio::fs::create_dir_all(&dir).await },
+                    |shell, res, cx| {
+                        match res {
+                            Ok(()) => {
+                                shell.push_auto_toast(
+                                    "Created download folder",
+                                    ToastKind::Success,
+                                    cx,
+                                );
+                                shell.run_doctor(cx);
+                            }
+                            Err(err) => {
+                                shell.push_auto_toast(
+                                    format!("Failed creating download folder: {err}"),
+                                    ToastKind::Warning,
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    },
+                );
+            }
+            DoctorFixAction::CleanStaleParts => {
+                let bin_dir = managed_bin_dir();
+                TokioBridge::spawn_for_entity(
+                    cx,
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            crate::doctor::clean_stale_part_files(&bin_dir)
+                        })
+                        .await
+                        .unwrap_or(0)
+                    },
+                    |shell, removed, cx| {
+                        shell.push_auto_toast(
+                            format!("Removed {removed} temporary file(s)"),
+                            ToastKind::Success,
+                            cx,
+                        );
+                        shell.run_doctor(cx);
+                        cx.notify();
+                    },
+                );
+            }
+        }
+    }
+
     pub fn push_auto_toast(
         &mut self,
         msg: impl Into<String>,
@@ -1136,9 +2524,17 @@ impl AppShell {
     fn on_close_inspector(
         &mut self,
         _: &CloseInspector,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.player.read(cx).quality_menu_open {
+            self.player.update(cx, |p, cx| p.close_quality_menu(cx));
+            return;
+        }
+        if window.is_fullscreen() && matches!(self.nav.read(cx).route, AppRoute::Watch(_)) {
+            window.toggle_fullscreen();
+            return;
+        }
         self.nav.update(cx, |nav, cx| nav.close_inspector(cx));
     }
 
@@ -1151,6 +2547,93 @@ impl AppShell {
         self.nav.update(cx, |nav, cx| nav.toggle_sidebar(cx));
     }
 
+    pub fn play_library_task(
+        &mut self,
+        task: &core_types::DownloadTask,
+        cx: &mut Context<Self>,
+    ) {
+        let is_audio = task.is_audio_only;
+        self.player.update(cx, |p, cx| p.play_local_file(task, cx));
+        if !is_audio {
+            self.nav
+                .update(cx, |nav, cx| nav.navigate(AppRoute::Watch("local-media".into()), cx));
+        }
+    }
+
+    fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.omni_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .picker_title_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .download_dir_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    fn on_player_toggle_play_pause(
+        &mut self,
+        _: &PlayerTogglePlayPause,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_text_input_focused(window, cx) || !self.player.read(cx).is_loaded() {
+            return;
+        }
+        self.player.update(cx, |p, cx| p.toggle_play_pause(cx));
+    }
+
+    fn on_player_seek_back(
+        &mut self,
+        _: &PlayerSeekBack,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_text_input_focused(window, cx) || !self.player.read(cx).is_loaded() {
+            return;
+        }
+        self.player.update(cx, |p, cx| p.seek_relative(-5.0, cx));
+    }
+
+    fn on_player_seek_fwd(
+        &mut self,
+        _: &PlayerSeekFwd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_text_input_focused(window, cx) || !self.player.read(cx).is_loaded() {
+            return;
+        }
+        self.player.update(cx, |p, cx| p.seek_relative(5.0, cx));
+    }
+
+    fn on_player_toggle_mute(
+        &mut self,
+        _: &PlayerToggleMute,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_text_input_focused(window, cx) || !self.player.read(cx).is_loaded() {
+            return;
+        }
+        self.player.update(cx, |p, cx| p.toggle_mute(cx));
+    }
+
+    fn on_player_toggle_theater(
+        &mut self,
+        _: &PlayerToggleTheater,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_text_input_focused(window, cx) || !self.player.read(cx).is_loaded() {
+            return;
+        }
+        self.player.update(cx, |p, cx| p.toggle_theater_mode(cx));
+    }
+
     fn on_open_downloads(
         &mut self,
         _: &OpenDownloads,
@@ -1160,2462 +2643,28 @@ impl AppShell {
         self.nav
             .update(cx, |nav, cx| nav.navigate(AppRoute::Downloads, cx));
     }
-
-    // --- Zone 1: Top Smart Omni-Bar (~52px) ---
-
-    fn render_omni_bar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav = self.nav.read(cx);
-        let is_browser = matches!(nav.route, AppRoute::Browser);
-        let theme_label = match nav.theme_mode {
-            ThemeMode::Dark => "Light",
-            ThemeMode::Light => "Dark",
-        };
-
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .h(px(52.0))
-            .px(px(SP_MD))
-            .gap(px(SP_MD))
-            .bg(theme.surface_bg)
-            .border_b_1()
-            .border_color(theme.border)
-            .flex_shrink_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SP_SM))
-                    .child(
-                        div()
-                            .id("btn-sidebar-toggle")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(32.0))
-                            .h(px(32.0))
-                            .rounded(px(RADIUS_SM))
-                            .bg(theme.card_bg)
-                            .hover(|s| s.bg(theme.card_hover_bg))
-                            .cursor_pointer()
-                            .text_size(px(TEXT_BASE))
-                            .text_color(theme.text_primary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.nav.update(cx, |nav, cx| nav.toggle_sidebar(cx));
-                                }),
-                            )
-                            .child("☰"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .w(px(10.0))
-                                    .h(px(10.0))
-                                    .rounded(px(3.0))
-                                    .bg(theme.accent),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_BASE))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme.text_primary)
-                                    .child("MediaHub"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_1()
-                    .max_w(px(680.0))
-                    .gap(px(SP_SM))
-                    .child(self.omni_input.clone())
-                    .child(
-                        div()
-                            .id("btn-omni-go")
-                            .px(px(SP_MD))
-                            .h(px(34.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(RADIUS_SM))
-                            .bg(theme.accent)
-                            .hover(|s| s.bg(theme.accent_hover))
-                            .cursor_pointer()
-                            .text_size(px(TEXT_SM))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.accent_text)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    let val = this.omni_input.read(cx).value().to_string();
-                                    this.route_raw_input(&val, cx);
-                                }),
-                            )
-                            .child("Go"),
-                    )
-                    .child(
-                        div()
-                            .id("btn-quick-paste")
-                            .px(px(SP_MD))
-                            .h(px(34.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(RADIUS_SM))
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.border)
-                            .hover(|s| s.bg(theme.card_hover_bg))
-                            .cursor_pointer()
-                            .text_size(px(TEXT_SM))
-                            .text_color(theme.text_primary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_quick_paste(cx);
-                                }),
-                            )
-                            .child("Quick Paste"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SP_SM))
-                    .child(
-                        div()
-                            .id("btn-quick-browser")
-                            .px(px(SP_MD))
-                            .h(px(32.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(RADIUS_SM))
-                            .bg(if is_browser {
-                                theme.accent
-                            } else {
-                                theme.card_bg
-                            })
-                            .border_1()
-                            .border_color(if is_browser {
-                                theme.accent
-                            } else {
-                                theme.border
-                            })
-                            .cursor_pointer()
-                            .text_size(px(TEXT_SM))
-                            .text_color(if is_browser {
-                                theme.accent_text
-                            } else {
-                                theme.text_primary
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    let next =
-                                        if matches!(this.nav.read(cx).route, AppRoute::Browser) {
-                                            AppRoute::Home
-                                        } else {
-                                            AppRoute::Browser
-                                        };
-                                    this.nav.update(cx, |nav, cx| nav.navigate(next, cx));
-                                }),
-                            )
-                            .child("Browser"),
-                    )
-                    .child(
-                        div()
-                            .id("btn-theme-toggle")
-                            .px(px(SP_MD))
-                            .h(px(32.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(RADIUS_SM))
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.border)
-                            .hover(|s| s.bg(theme.card_hover_bg))
-                            .cursor_pointer()
-                            .text_size(px(TEXT_SM))
-                            .text_color(theme.text_primary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.toggle_theme(cx);
-                                }),
-                            )
-                            .child(format!("Theme: {theme_label}")),
-                    ),
-            )
-    }
-
-    // --- Zone 2: Collapsible Primary Navigation Sidebar (220px / 64px) ---
-
-    fn render_sidebar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav = self.nav.read(cx);
-        let collapsed = nav.sidebar_collapsed;
-        let current_route = nav.route.clone();
-        let dl_badge_count = self.downloads.read(cx).queued_or_active_count();
-        let wl_count = self.library.read(cx).watch_later.len();
-        let sub_count = self.library.read(cx).subscriptions.len();
-        let width = if collapsed { px(64.0) } else { px(220.0) };
-
-        div()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .w(width)
-            .flex_shrink_0()
-            .bg(theme.surface_bg)
-            .border_r_1()
-            .border_color(theme.border)
-            .py(px(SP_MD))
-            .px(px(SP_SM))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SP_MD))
-                    .child(self.render_sidebar_section(
-                        "CONTENT",
-                        collapsed,
-                        theme,
-                        vec![
-                            self.render_nav_item(
-                                "nav-home",
-                                "HM",
-                                "Home",
-                                None,
-                                current_route == AppRoute::Home,
-                                collapsed,
-                                theme,
-                                AppRoute::Home,
-                                cx,
-                            ),
-                            self.render_nav_item(
-                                "nav-subs",
-                                "SB",
-                                "Subscriptions",
-                                (sub_count > 0).then(|| sub_count.to_string()),
-                                current_route == AppRoute::Subscriptions,
-                                collapsed,
-                                theme,
-                                AppRoute::Subscriptions,
-                                cx,
-                            ),
-                            self.render_nav_item(
-                                "nav-wl",
-                                "WL",
-                                "Watch Later",
-                                (wl_count > 0).then(|| wl_count.to_string()),
-                                current_route == AppRoute::WatchLater,
-                                collapsed,
-                                theme,
-                                AppRoute::WatchLater,
-                                cx,
-                            ),
-                        ],
-                    ))
-                    .child(self.render_sidebar_section(
-                        "ALL SITES",
-                        collapsed,
-                        theme,
-                        vec![self.render_nav_item(
-                            "nav-browser",
-                            "BR",
-                            "Universal Browser",
-                            None,
-                            current_route == AppRoute::Browser,
-                            collapsed,
-                            theme,
-                            AppRoute::Browser,
-                            cx,
-                        )],
-                    ))
-                    .child(self.render_sidebar_section(
-                        "FILES",
-                        collapsed,
-                        theme,
-                        vec![
-                            self.render_nav_item(
-                                "nav-downloads",
-                                "DL",
-                                "Downloads",
-                                (dl_badge_count > 0).then(|| dl_badge_count.to_string()),
-                                current_route == AppRoute::Downloads,
-                                collapsed,
-                                theme,
-                                AppRoute::Downloads,
-                                cx,
-                            ),
-                            self.render_nav_item(
-                                "nav-library",
-                                "LB",
-                                "Local Library",
-                                None,
-                                current_route == AppRoute::Library,
-                                collapsed,
-                                theme,
-                                AppRoute::Library,
-                                cx,
-                            ),
-                        ],
-                    )),
-            )
-            .child(
-                div()
-                    .pt(px(SP_SM))
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(self.render_nav_item(
-                        "nav-settings",
-                        "ST",
-                        "Settings",
-                        None,
-                        current_route == AppRoute::Settings,
-                        collapsed,
-                        theme,
-                        AppRoute::Settings,
-                        cx,
-                    )),
-            )
-    }
-
-    fn render_sidebar_section(
-        &self,
-        title: &'static str,
-        collapsed: bool,
-        theme: Theme,
-        items: Vec<gpui::AnyElement>,
-    ) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(SP_XS))
-            .when(!collapsed, |el| {
-                el.child(
-                    div()
-                        .px(px(SP_SM))
-                        .pb(px(2.0))
-                        .text_size(px(TEXT_XS))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_muted)
-                        .child(title),
-                )
-            })
-            .children(items)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_nav_item(
-        &self,
-        id: &'static str,
-        icon: &'static str,
-        label: &'static str,
-        badge: Option<String>,
-        active: bool,
-        collapsed: bool,
-        theme: Theme,
-        target: AppRoute,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .justify_between()
-            .h(px(36.0))
-            .px(px(SP_SM))
-            .rounded(px(RADIUS_SM))
-            .bg(if active {
-                theme.card_bg
-            } else {
-                gpui::transparent_black()
-            })
-            .hover(|s| s.bg(theme.card_hover_bg))
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    let route = target.clone();
-                    this.nav.update(cx, |nav, cx| nav.navigate(route, cx));
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SP_SM))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(28.0))
-                            .h(px(24.0))
-                            .rounded(px(4.0))
-                            .bg(if active {
-                                theme.accent
-                            } else {
-                                theme.badge_bg
-                            })
-                            .text_size(px(TEXT_XS))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(if active {
-                                theme.accent_text
-                            } else {
-                                theme.text_secondary
-                            })
-                            .child(icon),
-                    )
-                    .when(!collapsed, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(TEXT_SM + 1.0))
-                                .font_weight(if active {
-                                    gpui::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui::FontWeight::NORMAL
-                                })
-                                .text_color(if active {
-                                    theme.text_primary
-                                } else {
-                                    theme.text_secondary
-                                })
-                                .child(label),
-                        )
-                    }),
-            )
-            .when(!collapsed, |el| {
-                el.when_some(badge, |el, count| {
-                    el.child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(999.0))
-                            .bg(theme.accent)
-                            .text_size(px(TEXT_XS))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme.accent_text)
-                            .child(count),
-                    )
-                })
-            })
-            .into_any_element()
-    }
-
-    // --- Zone 3: Main Stage (`flex_1`, `min_w_0`) ---
-
-    fn render_main_stage(&mut self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let route = self.nav.read(cx).route.clone();
-
-        // Virtualized `uniform_list` routes own their viewport height directly (no outer scroll wrapper).
-        match route {
-            AppRoute::Home => div()
-                .id("main-stage")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .bg(theme.canvas_bg)
-                .child(render_home_view(self, cx)),
-            AppRoute::Search(ref q) => div()
-                .id("main-stage")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .bg(theme.canvas_bg)
-                .child(render_search_view(self, q, cx)),
-            AppRoute::Channel(ref cid) => div()
-                .id("main-stage")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .bg(theme.canvas_bg)
-                .child(render_channel_view(self, cid, cx)),
-            AppRoute::Playlist(ref pid) => div()
-                .id("main-stage")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .bg(theme.canvas_bg)
-                .child(render_playlist_view(self, pid, cx)),
-            other_route => div()
-                .id("main-stage")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_y_scroll()
-                .bg(theme.canvas_bg)
-                .p(px(SP_XL))
-                .gap(px(SP_LG))
-                .child(match other_route {
-                    AppRoute::Subscriptions => {
-                        self.render_subscriptions_view(theme, cx).into_any_element()
-                    }
-                    AppRoute::WatchLater => {
-                        self.render_watch_later_view(theme, cx).into_any_element()
-                    }
-                    AppRoute::Browser => self.render_browser_view(theme, cx).into_any_element(),
-                    AppRoute::Watch(video_id) => {
-                        self.render_watch_view(&video_id, theme, cx).into_any_element()
-                    }
-                    AppRoute::Downloads => self.render_downloads_view(theme, cx).into_any_element(),
-                    AppRoute::Settings => render_settings_view(self, theme, cx).into_any_element(),
-                    other => self.render_generic_route_view(&other, theme).into_any_element(),
-                }),
-        }
-    }
-
-    fn render_watch_later_view(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let items = self.library.read(cx).watch_later.clone();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(SP_LG))
-            .child(
-                div()
-                    .text_size(px(TEXT_XL))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme.text_primary)
-                    .child(format!("Watch Later ({})", items.len())),
-            )
-            .child(if items.is_empty() {
-                self.render_empty_state(
-                    "No videos saved to Watch Later",
-                    "Click '+ Later' on any video card in Home to bookmark it into SQLite.",
-                    theme,
-                )
-                .into_any_element()
-            } else {
-                let mut rows = Vec::with_capacity(items.len());
-                for (i, video) in items.into_iter().enumerate() {
-                    let v_watch = video.clone();
-                    let v_dl = video.clone();
-                    let v_rm = video.clone();
-                    let v_dur = video.formatted_duration();
-                    rows.push(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(SP_MD))
-                            .p(px(SP_MD))
-                            .rounded(px(RADIUS_MD))
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_BASE))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child(video.title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_XS))
-                                            .text_color(theme.text_secondary)
-                                            .child(format!(
-                                                "{} · {}",
-                                                video.channel_name,
-                                                v_dur
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SP_SM))
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("wl-play-{i}")))
-                                            .px(px(10.0))
-                                            .h(px(30.0))
-                                            .flex()
-                                            .items_center()
-                                            .rounded(px(RADIUS_SM))
-                                            .bg(theme.surface_bg)
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .cursor_pointer()
-                                            .text_size(px(TEXT_XS))
-                                            .text_color(theme.text_primary)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.open_watch_video(v_watch.clone(), cx);
-                                                }),
-                                            )
-                                            .child("▶ Watch"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("wl-dl-{i}")))
-                                            .px(px(10.0))
-                                            .h(px(30.0))
-                                            .flex()
-                                            .items_center()
-                                            .rounded(px(RADIUS_SM))
-                                            .bg(theme.accent)
-                                            .cursor_pointer()
-                                            .text_size(px(TEXT_XS))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.accent_text)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.handle_quick_download(v_dl.clone(), cx);
-                                                }),
-                                            )
-                                            .child("↓ Download"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("wl-rm-{i}")))
-                                            .px(px(10.0))
-                                            .h(px(30.0))
-                                            .flex()
-                                            .items_center()
-                                            .rounded(px(RADIUS_SM))
-                                            .bg(theme.surface_bg)
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .cursor_pointer()
-                                            .text_size(px(TEXT_XS))
-                                            .text_color(theme.status_error)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_watch_later(v_rm.clone(), cx);
-                                                }),
-                                            )
-                                            .child("Remove"),
-                                    ),
-                            ),
-                    );
-                }
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SP_SM))
-                    .children(rows)
-                    .into_any_element()
-            })
-    }
-
-    fn render_subscriptions_view(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let subs = self.library.read(cx).subscriptions.clone();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(SP_LG))
-            .child(
-                div()
-                    .text_size(px(TEXT_XL))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme.text_primary)
-                    .child(format!("Subscriptions ({})", subs.len())),
-            )
-            .child(if subs.is_empty() {
-                self.render_empty_state(
-                    "No channel subscriptions yet",
-                    "Open any video in Watch view and click 'Subscribe' to persist channels in SQLite.",
-                    theme,
-                )
-                .into_any_element()
-            } else {
-                let mut rows = Vec::with_capacity(subs.len());
-                for (i, sub) in subs.into_iter().enumerate() {
-                    let cid = sub.channel_id.clone();
-                    let cname = sub.channel_name.clone();
-                    rows.push(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .p(px(SP_MD))
-                            .rounded(px(RADIUS_MD))
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child({
-                                        let open_cid = sub.channel_id.clone();
-                                        div()
-                                            .id(SharedString::from(format!("sub-open-{i}")))
-                                            .text_size(px(TEXT_BASE))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.accent)
-                                            .hover(move |s| s.text_color(theme.accent_hover))
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.open_channel(open_cid.clone(), cx);
-                                                }),
-                                            )
-                                            .child(sub.channel_name)
-                                    })
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_XS))
-                                            .text_color(theme.text_secondary)
-                                            .child(sub.channel_url),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("sub-rm-{i}")))
-                                    .px(px(10.0))
-                                    .h(px(30.0))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(RADIUS_SM))
-                                    .bg(theme.surface_bg)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .cursor_pointer()
-                                    .text_size(px(TEXT_XS))
-                                    .text_color(theme.status_error)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            let cid_inner = cid.clone();
-                                            let cname_inner = cname.clone();
-                                            this.library.update(cx, |lib, cx| {
-                                                lib.remove_subscription(&cid_inner, cx);
-                                            });
-                                            let storage = StorageGlobal::global(cx);
-                                            TokioBridge::spawn_for_entity(
-                                                cx,
-                                                async move {
-                                                    storage.remove_subscription(&cid_inner).await
-                                                },
-                                                move |shell, _, cx| {
-                                                    shell.push_auto_toast(
-                                                        format!("Unsubscribed from {cname_inner}"),
-                                                        ToastKind::Info,
-                                                        cx,
-                                                    );
-                                                },
-                                            );
-                                        }),
-                                    )
-                                    .child("Unsubscribe"),
-                            ),
-                    );
-                }
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SP_SM))
-                    .children(rows)
-                    .into_any_element()
-            })
-    }
-
-    fn render_browser_view(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let browser_url = self.nav.read(cx).browser_url.clone();
-        let detected_count = self.detected_media.len();
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .gap(px(SP_LG))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .p(px(SP_MD))
-                    .rounded(px(RADIUS_MD))
-                    .bg(theme.surface_bg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SP_SM))
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(RADIUS_SM))
-                                    .bg(theme.badge_bg)
-                                    .text_size(px(TEXT_XS))
-                                    .text_color(theme.text_secondary)
-                                    .child("WEBVIEW HOST"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .text_color(theme.text_primary)
-                                    .child(browser_url),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("btn-detected-media-badge")
-                            .px(px(SP_MD))
-                            .h(px(32.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(SP_SM))
-                            .rounded(px(RADIUS_SM))
-                            .bg(theme.accent)
-                            .hover(|s| s.bg(theme.accent_hover))
-                            .cursor_pointer()
-                            .text_size(px(TEXT_SM))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.accent_text)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.nav.update(cx, |nav, cx| {
-                                        nav.set_inspector(InspectorMode::MediaSniffer, cx);
-                                    });
-                                }),
-                            )
-                            .child(format!("Detected Media ({detected_count})")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(360.0))
-                    .items_center()
-                    .justify_center()
-                    .gap(px(SP_SM))
-                    .rounded(px(RADIUS_LG))
-                    .bg(theme.card_bg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .p(px(SP_XL))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_LG))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme.text_primary)
-                            .child("Universal Browser Viewport (Phase 6 WebView Placeholder)"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_SM))
-                            .text_color(theme.text_secondary)
-                            .child("Clicking 'Detected Media (2)' docks the Right Inspector Drawer as a flex sibling, preventing WebView2 airspace overlap."),
-                    ),
-            )
-    }
-
-    fn render_watch_view(
-        &mut self,
-        video_id: &str,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (watch_state, details_opt) = {
-            let feed = self.feed.read(cx);
-            (feed.watch_state.clone(), feed.watch_details.clone())
-        };
-
-        let video = details_opt
-            .as_ref()
-            .filter(|d| d.item.id == video_id)
-            .map(|d| d.item.clone())
-            .or_else(|| {
-                self.feed
-                    .read(cx)
-                    .home_videos
-                    .iter()
-                    .find(|v| v.id == video_id)
-                    .cloned()
-            })
-            .or_else(|| self.nav.read(cx).mini_player_video.clone())
-            .unwrap_or_else(|| VideoItem {
-                id: video_id.to_string(),
-                title: format!("YouTube Video ({video_id})"),
-                channel_name: "YouTube".to_string(),
-                channel_id: String::new(),
-                thumbnail_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
-                duration_secs: 0,
-                views_text: "Loading...".to_string(),
-                published_text: String::new(),
-                source_url: format!("https://www.youtube.com/watch?v={video_id}"),
-                platform: MediaPlatform::YouTube,
-            });
-
-        let is_subbed = self.library.read(cx).is_subscribed(&video.channel_id);
-        let video_for_sub = video.clone();
-        let video_for_picker = video.clone();
-        let chan_id = video.channel_id.clone();
-
-        let thumb_preview = render_cached_thumbnail(
-            self,
-            &video.thumbnail_url,
-            320.0,
-            Some(video.formatted_duration()),
-            cx,
-        );
-
-        let desc_text = details_opt
-            .as_ref()
-            .map(|d| d.description.chars().take(400).collect::<String>())
-            .unwrap_or_default();
-        let likes_meta = details_opt
-            .as_ref()
-            .and_then(|d| d.likes_text.clone())
-            .unwrap_or_default();
-        let related_items = details_opt
-            .as_ref()
-            .map(|d| d.related.iter().take(6).cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-
-        let mut root = div()
-            .flex()
-            .flex_col()
-            .gap(px(SP_LG))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(320.0))
-                    .rounded(px(RADIUS_LG))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(thumb_preview)
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(12.0))
-                            .left(px(12.0))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(RADIUS_SM))
-                            .bg(rgb(0x0B0D12))
-                            .text_size(px(TEXT_XS))
-                            .text_color(rgb(0xFFFFFF))
-                            .child("Native Video Player arrives in Phase 5 · Live metadata & formats ready"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .p(px(SP_LG))
-                    .rounded(px(RADIUS_MD))
-                    .bg(theme.card_bg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_LG))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(video.title),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("watch-chan-link")
-                                            .text_size(px(TEXT_SM))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.accent)
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if !chan_id.is_empty() {
-                                                        this.open_channel(chan_id.clone(), cx);
-                                                    }
-                                                }),
-                                            )
-                                            .child(video.channel_name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .text_color(theme.text_secondary)
-                                            .child(if likes_meta.is_empty() {
-                                                format!("· {} · {}", video.views_text, video.published_text)
-                                            } else {
-                                                format!(
-                                                    "· {} · {} · {}",
-                                                    video.views_text, likes_meta, video.published_text
-                                                )
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SP_SM))
-                            .child(
-                                div()
-                                    .id("btn-watch-subscribe")
-                                    .px(px(SP_MD))
-                                    .h(px(34.0))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(RADIUS_SM))
-                                    .bg(if is_subbed {
-                                        theme.status_active
-                                    } else {
-                                        theme.surface_bg
-                                    })
-                                    .border_1()
-                                    .border_color(if is_subbed {
-                                        theme.status_active
-                                    } else {
-                                        theme.border
-                                    })
-                                    .cursor_pointer()
-                                    .text_size(px(TEXT_SM))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(if is_subbed {
-                                        theme.accent_text
-                                    } else {
-                                        theme.text_primary
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.toggle_subscription(&video_for_sub, cx);
-                                        }),
-                                    )
-                                    .child(if is_subbed { "✓ Subscribed" } else { "+ Subscribe" }),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-watch-download")
-                                    .px(px(SP_MD))
-                                    .h(px(34.0))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(RADIUS_SM))
-                                    .bg(theme.accent)
-                                    .hover(|s| s.bg(theme.accent_hover))
-                                    .cursor_pointer()
-                                    .text_size(px(TEXT_SM))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.accent_text)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.open_format_picker(video_for_picker.clone(), cx);
-                                        }),
-                                    )
-                                    .child("↓ Download Formats"),
-                            ),
-                    ),
-            );
-
-        if let LoadState::Error(err) = watch_state {
-            let vid_retry = video_id.to_string();
-            root = root.child(render_error_card(
-                "Could not load full video details",
-                err,
-                "watch-retry-btn",
-                move |this, cx| this.load_watch_details(vid_retry.clone(), true, cx),
-                cx,
-            ));
-        } else if !desc_text.is_empty() {
-            root = root.child(
-                div()
-                    .p(px(SP_MD))
-                    .rounded(px(RADIUS_MD))
-                    .bg(theme.card_bg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_size(px(TEXT_SM))
-                    .text_color(theme.text_secondary)
-                    .child(desc_text),
-            );
-        }
-
-        if !related_items.is_empty() {
-            let mut rel_rows = Vec::with_capacity(related_items.len());
-            for (idx, rel) in related_items.into_iter().enumerate() {
-                let rel_watch = rel.clone();
-                let rel_dl = rel.clone();
-                let rel_dur = rel.formatted_duration();
-                rel_rows.push(
-                    div()
-                        .id(("watch-rel", idx))
-                        .p(px(SP_SM))
-                        .rounded(px(RADIUS_SM))
-                        .bg(theme.card_bg)
-                        .border_1()
-                        .border_color(theme.border)
-                        .hover(move |s| s.border_color(theme.accent))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(SP_MD))
-                        .child(
-                            div()
-                                .id(("watch-rel-open", idx))
-                                .flex_1()
-                                .min_w_0()
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.open_watch_video(rel_watch.clone(), cx);
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(TEXT_SM))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text_primary)
-                                        .child(rel.title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(TEXT_XS))
-                                        .text_color(theme.text_muted)
-                                        .child(format!(
-                                            "{} · {} · {}",
-                                            rel.channel_name,
-                                            rel.views_text,
-                                            rel_dur
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(("watch-rel-dl", idx))
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(RADIUS_SM))
-                                .bg(theme.accent)
-                                .text_size(px(TEXT_XS))
-                                .text_color(theme.accent_text)
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.handle_quick_download(rel_dl.clone(), cx);
-                                    }),
-                                )
-                                .child("↓"),
-                        ),
-                );
-            }
-
-            root = root.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SP_SM))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_BASE))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child("Related Videos"),
-                    )
-                    .children(rel_rows),
-            );
-        }
-
-        root
-    }
-
-    fn render_downloads_view(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let tasks = self.downloads.read(cx).tasks.clone();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(SP_LG))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(TEXT_XL))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme.text_primary)
-                            .child(format!("Downloads ({})", tasks.len())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SP_SM))
-                            .child(
-                                div()
-                                    .id("btn-dl-clear-completed")
-                                    .px(px(SP_MD))
-                                    .h(px(30.0))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(RADIUS_SM))
-                                    .bg(theme.card_bg)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .hover(|s| s.bg(theme.card_hover_bg))
-                                    .cursor_pointer()
-                                    .text_size(px(TEXT_XS + 1.0))
-                                    .text_color(theme.text_primary)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.clear_completed_downloads(cx);
-                                        }),
-                                    )
-                                    .child("Clear Completed"),
-                            ),
-                    ),
-            )
-            .child(if tasks.is_empty() {
-                self.render_empty_state(
-                    "No downloads in queue",
-                    "Queue any video from Home, the Format Picker, or the Media Sniffer — downloads persist in SQLite.",
-                    theme,
-                )
-                .into_any_element()
-            } else {
-                let mut rows = Vec::with_capacity(tasks.len());
-                for (idx, task) in tasks.into_iter().enumerate() {
-                    let ratio = task.progress_ratio();
-                    let pct = (ratio * 100.0).round() as u32;
-                    let task_id = task.id;
-                    let status_color = match task.status {
-                        DownloadStatus::Downloading | DownloadStatus::Completed => {
-                            theme.status_active
-                        }
-                        DownloadStatus::Muxing | DownloadStatus::Paused => theme.status_warning,
-                        DownloadStatus::Failed(_) => theme.status_error,
-                        DownloadStatus::Queued => theme.text_secondary,
-                    };
-                    let action_label = match task.status {
-                        DownloadStatus::Downloading => Some("Pause"),
-                        DownloadStatus::Paused | DownloadStatus::Queued => Some("Resume"),
-                        _ => None,
-                    };
-
-                    rows.push(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SP_SM))
-                            .p(px(SP_LG))
-                            .rounded(px(RADIUS_MD))
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(TEXT_BASE))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme.text_primary)
-                                                    .child(task.title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(TEXT_XS))
-                                                    .text_color(theme.text_secondary)
-                                                    .child(format!(
-                                                        "{} · {}",
-                                                        task.format_label, task.output_path
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SP_SM))
-                                            .child(
-                                                div()
-                                                    .text_size(px(TEXT_SM))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(status_color)
-                                                    .child(task.status.label()),
-                                            )
-                                            .when_some(action_label, |el, lbl| {
-                                                el.child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "dl-toggle-{idx}"
-                                                        )))
-                                                        .px(px(10.0))
-                                                        .py(px(4.0))
-                                                        .rounded(px(RADIUS_SM))
-                                                        .bg(theme.surface_bg)
-                                                        .border_1()
-                                                        .border_color(theme.border)
-                                                        .hover(|s| s.bg(theme.card_hover_bg))
-                                                        .cursor_pointer()
-                                                        .text_size(px(TEXT_XS))
-                                                        .text_color(theme.text_primary)
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                this.toggle_pause_persisted_download(
-                                                                    task_id, cx,
-                                                                );
-                                                            }),
-                                                        )
-                                                        .child(lbl),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "dl-remove-{idx}"
-                                                    )))
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(RADIUS_SM))
-                                                    .bg(theme.surface_bg)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .hover(|s| s.bg(theme.card_hover_bg))
-                                                    .cursor_pointer()
-                                                    .text_size(px(TEXT_XS))
-                                                    .text_color(theme.status_error)
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            this.delete_persisted_download(
-                                                                task_id, cx,
-                                                            );
-                                                        }),
-                                                    )
-                                                    .child("Remove"),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(6.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.surface_bg)
-                                    .overflow_hidden()
-                                    .child(div().h_full().w(relative(ratio)).bg(status_color)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_size(px(TEXT_XS))
-                                    .text_color(theme.text_secondary)
-                                    .child(format!(
-                                        "{} / {} ({pct}%)",
-                                        format_bytes(task.bytes_downloaded),
-                                        task.total_bytes
-                                            .map(format_bytes)
-                                            .unwrap_or_else(|| "Queued".to_string())
-                                    ))
-                                    .child(if task.speed_bytes_per_sec > 0 {
-                                        format!(
-                                            "{} · {} threads",
-                                            format_speed(task.speed_bytes_per_sec),
-                                            task.active_threads
-                                        )
-                                    } else {
-                                        "Idle".to_string()
-                                    }),
-                            ),
-                    );
-                }
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SP_MD))
-                    .children(rows)
-                    .into_any_element()
-            })
-    }
-
-    fn render_empty_state(
-        &self,
-        title: &'static str,
-        subtitle: &'static str,
-        theme: Theme,
-    ) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(SP_SM))
-            .p(px(SP_XL * 1.5))
-            .rounded(px(RADIUS_LG))
-            .bg(theme.card_bg)
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .text_size(px(TEXT_LG))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.text_primary)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(px(TEXT_SM))
-                    .text_color(theme.text_secondary)
-                    .child(subtitle),
-            )
-    }
-
-    fn render_generic_route_view(&self, route: &AppRoute, theme: Theme) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(SP_MD))
-            .p(px(SP_XL))
-            .rounded(px(RADIUS_LG))
-            .bg(theme.card_bg)
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .text_size(px(TEXT_XL))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme.text_primary)
-                    .child(route.title()),
-            )
-            .child(
-                div()
-                    .text_size(px(TEXT_BASE))
-                    .text_color(theme.text_secondary)
-                    .child("Styled route placeholder — ready to connect to YouTube / local media services in upcoming phases."),
-            )
-    }
-
-    // --- Zone 4: Docked Contextual Inspector Drawer (340px, flex sibling) ---
-
-    fn render_inspector_drawer(
-        &mut self,
-        mode: &InspectorMode,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let header_title = match mode {
-            InspectorMode::FormatPicker(_) => "Format Picker",
-            InspectorMode::MediaSniffer => "Media Sniffer",
-            InspectorMode::QuickQueue => "Quick Queue",
-            InspectorMode::Closed => "",
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .w(px(340.0))
-            .flex_shrink_0()
-            .bg(theme.surface_bg)
-            .border_l_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .h(px(48.0))
-                    .px(px(SP_LG))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .text_size(px(TEXT_BASE))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme.text_primary)
-                            .child(header_title),
-                    )
-                    .child(
-                        div()
-                            .id("btn-close-inspector")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(RADIUS_SM))
-                            .bg(theme.card_bg)
-                            .hover(|s| s.bg(theme.card_hover_bg))
-                            .cursor_pointer()
-                            .text_size(px(TEXT_XS))
-                            .text_color(theme.text_secondary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.nav.update(cx, |nav, cx| nav.close_inspector(cx));
-                                }),
-                            )
-                            .child("✕ Esc"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("inspector-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(SP_LG))
-                    .gap(px(SP_MD))
-                    .child(match mode {
-                        InspectorMode::FormatPicker(video) => {
-                            self.render_format_picker(video, theme, cx).into_any_element()
-                        }
-                        InspectorMode::MediaSniffer => {
-                            self.render_media_sniffer(theme, cx).into_any_element()
-                        }
-                        InspectorMode::QuickQueue => {
-                            self.render_quick_queue(theme, cx).into_any_element()
-                        }
-                        InspectorMode::Closed => div().into_any_element(),
-                    }),
-            )
-    }
-
-    fn render_format_picker(
-        &mut self,
-        video: &VideoItem,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let is_video_tab = self.format_tab == FormatTab::Video;
-        let (picker_state, picker_details) = {
-            let feed = self.feed.read(cx);
-            let matches_video = feed.picker_video_id.as_deref() == Some(video.id.as_str());
-            if matches_video {
-                (feed.picker_state.clone(), feed.picker_details.clone())
-            } else {
-                (LoadState::Idle, None)
-            }
-        };
-
-        let all_formats: Vec<StreamFormat> = picker_details
-            .as_ref()
-            .map(|d| d.formats.clone())
-            .unwrap_or_default();
-
-        let filtered_formats: Vec<StreamFormat> = all_formats
-            .iter()
-            .filter(|f| f.is_audio_only == !is_video_tab)
-            .cloned()
-            .collect();
-
-        let active_video = picker_details
-            .as_ref()
-            .map(|d| d.item.clone())
-            .unwrap_or_else(|| video.clone());
-
-        let selected_fmt = all_formats
-            .iter()
-            .find(|f| f.format_id == self.selected_format_id)
-            .or_else(|| filtered_formats.first())
-            .or_else(|| all_formats.first())
-            .cloned();
-
-        let thumb_el = render_cached_thumbnail(
-            self,
-            &active_video.thumbnail_url,
-            152.0,
-            Some(active_video.formatted_duration()),
-            cx,
-        );
-
-        let all_for_video_tab = all_formats.clone();
-        let all_for_audio_tab = all_formats.clone();
-
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .gap(px(SP_MD))
-            .child(
-                div()
-                    .w_full()
-                    .rounded(px(RADIUS_MD))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(thumb_el),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SP_XS))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_XS))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_secondary)
-                            .child("OUTPUT TITLE"),
-                    )
-                    .child(self.picker_title_input.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(SP_SM))
-                    .child(
-                        div()
-                            .id("tab-video")
-                            .flex_1()
-                            .h(px(32.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(RADIUS_SM))
-                            .bg(if is_video_tab {
-                                theme.accent
-                            } else {
-                                theme.card_bg
-                            })
-                            .cursor_pointer()
-                            .text_size(px(TEXT_SM))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(if is_video_tab {
-                                theme.accent_text
-                            } else {
-                                theme.text_secondary
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.format_tab = FormatTab::Video;
-                                    if let Some(f) =
-                                        all_for_video_tab.iter().find(|f| !f.is_audio_only)
-                                    {
-                                        this.selected_format_id = f.format_id.clone();
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child("Video"),
-                    )
-                    .child(
-                        div()
-                            .id("tab-audio")
-                            .flex_1()
-                            .h(px(32.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(RADIUS_SM))
-                            .bg(if !is_video_tab {
-                                theme.accent
-                            } else {
-                                theme.card_bg
-                            })
-                            .cursor_pointer()
-                            .text_size(px(TEXT_SM))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(if !is_video_tab {
-                                theme.accent_text
-                            } else {
-                                theme.text_secondary
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.format_tab = FormatTab::Audio;
-                                    if let Some(f) =
-                                        all_for_audio_tab.iter().find(|f| f.is_audio_only)
-                                    {
-                                        this.selected_format_id = f.format_id.clone();
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child("Audio Only"),
-                    ),
-            );
-
-        // Live format list / loading / error state
-        let formats_section = match picker_state {
-            LoadState::Loading => div()
-                .p(px(SP_MD))
-                .rounded(px(RADIUS_SM))
-                .bg(theme.card_bg)
-                .border_1()
-                .border_color(theme.border)
-                .text_size(px(TEXT_SM))
-                .text_color(theme.text_secondary)
-                .child("Extracting live YouTube stream formats via RustyPipe...")
-                .into_any_element(),
-            LoadState::Error(err) => {
-                let vid_retry = video.id.clone();
-                render_error_card(
-                    "Format extraction failed",
-                    err,
-                    "picker-retry-btn",
-                    move |this, cx| this.load_picker_details(vid_retry.clone(), true, cx),
-                    cx,
-                )
-            }
-            _ if filtered_formats.is_empty() => div()
-                .p(px(SP_MD))
-                .rounded(px(RADIUS_SM))
-                .bg(theme.card_bg)
-                .border_1()
-                .border_color(theme.border)
-                .text_size(px(TEXT_XS))
-                .text_color(theme.text_muted)
-                .child(if video.platform == MediaPlatform::YouTube {
-                    "No streams available for this tab (YouTube may require BotGuard/PO token for this video). You can still queue using default settings."
-                } else {
-                    "Direct stream URL ready to queue."
-                })
-                .into_any_element(),
-            _ => {
-                let mut rows = Vec::with_capacity(filtered_formats.len());
-                for (i, fmt) in filtered_formats.into_iter().enumerate() {
-                    let is_selected = selected_fmt
-                        .as_ref()
-                        .map(|s| s.format_id == fmt.format_id)
-                        .unwrap_or(false);
-                    let fmt_id = fmt.format_id.clone();
-                    let codec_info = fmt
-                        .codec
-                        .clone()
-                        .unwrap_or_else(|| fmt.container.clone());
-
-                    let mut title_row = div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(TEXT_SM + 1.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(format!("{} · {}", fmt.label, fmt.container)),
-                        );
-
-                    if fmt.needs_muxing {
-                        title_row = title_row.child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(theme.badge_bg)
-                                .text_size(px(10.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.status_warning)
-                                .child("Mux"),
-                        );
-                    }
-
-                    rows.push(
-                        div()
-                            .id(SharedString::from(format!("fmt-row-{i}")))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .p(px(SP_MD))
-                            .rounded(px(RADIUS_SM))
-                            .bg(if is_selected {
-                                theme.card_hover_bg
-                            } else {
-                                theme.card_bg
-                            })
-                            .border_1()
-                            .border_color(if is_selected {
-                                theme.accent
-                            } else {
-                                theme.border
-                            })
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.selected_format_id = fmt_id.clone();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(title_row)
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_XS))
-                                            .text_color(theme.text_secondary)
-                                            .child(format!(
-                                                "{codec_info} · {}",
-                                                if fmt.needs_muxing {
-                                                    "Adaptive + Best Audio"
-                                                } else {
-                                                    "Direct stream"
-                                                }
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_XS))
-                                    .text_color(theme.text_secondary)
-                                    .child(fmt.formatted_size()),
-                            ),
-                    );
-                }
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SP_SM))
-                    .children(rows)
-                    .into_any_element()
-            }
-        };
-
-        content = content.child(formats_section);
-
-        let source_url_now = active_video.source_url.clone();
-        let source_url_queue = active_video.source_url.clone();
-        let fmt_now = selected_fmt.clone();
-        let fmt_queue = selected_fmt;
-
-        content.child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(SP_SM))
-                .child(
-                    div()
-                        .id("btn-download-now")
-                        .flex_1()
-                        .h(px(38.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(RADIUS_SM))
-                        .bg(theme.accent)
-                        .hover(|s| s.bg(theme.accent_hover))
-                        .cursor_pointer()
-                        .text_size(px(TEXT_SM))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.accent_text)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                let custom_title =
-                                    this.picker_title_input.read(cx).value().to_string();
-                                let title = if custom_title.trim().is_empty() {
-                                    "Untitled Media".to_string()
-                                } else {
-                                    custom_title
-                                };
-                                if let Some(f) = &fmt_now {
-                                    let ext = f.container.to_ascii_lowercase();
-                                    this.enqueue_persisted_download_with_streams(
-                                        title,
-                                        source_url_now.clone(),
-                                        format!("{} · {}", f.label, f.container),
-                                        &f.label,
-                                        &ext,
-                                        f.filesize_bytes,
-                                        f.video_url.clone(),
-                                        f.audio_url.clone(),
-                                        cx,
-                                    );
-                                } else {
-                                    let q = this.settings.read(cx).settings.default_video_quality.clone();
-                                    this.enqueue_persisted_download_with_streams(
-                                        title,
-                                        source_url_now.clone(),
-                                        format!("{q} · MP4"),
-                                        &q,
-                                        "mp4",
-                                        None,
-                                        None,
-                                        None,
-                                        cx,
-                                    );
-                                }
-                                this.nav.update(cx, |nav, cx| {
-                                    nav.set_inspector(InspectorMode::QuickQueue, cx);
-                                });
-                            }),
-                        )
-                        .child("Download Now"),
-                )
-                .child(
-                    div()
-                        .id("btn-add-to-queue")
-                        .px(px(12.0))
-                        .h(px(38.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(RADIUS_SM))
-                        .bg(theme.card_bg)
-                        .border_1()
-                        .border_color(theme.border)
-                        .hover(|s| s.bg(theme.card_hover_bg))
-                        .cursor_pointer()
-                        .text_size(px(TEXT_SM))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text_primary)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                let custom_title =
-                                    this.picker_title_input.read(cx).value().to_string();
-                                let title = if custom_title.trim().is_empty() {
-                                    "Untitled Media".to_string()
-                                } else {
-                                    custom_title
-                                };
-                                if let Some(f) = &fmt_queue {
-                                    let ext = f.container.to_ascii_lowercase();
-                                    this.enqueue_persisted_download_with_streams(
-                                        title,
-                                        source_url_queue.clone(),
-                                        format!("{} · {}", f.label, f.container),
-                                        &f.label,
-                                        &ext,
-                                        f.filesize_bytes,
-                                        f.video_url.clone(),
-                                        f.audio_url.clone(),
-                                        cx,
-                                    );
-                                } else {
-                                    let q = this.settings.read(cx).settings.default_video_quality.clone();
-                                    this.enqueue_persisted_download_with_streams(
-                                        title,
-                                        source_url_queue.clone(),
-                                        format!("{q} · MP4"),
-                                        &q,
-                                        "mp4",
-                                        None,
-                                        None,
-                                        None,
-                                        cx,
-                                    );
-                                }
-                            }),
-                        )
-                        .child("+ Queue"),
-                ),
-        )
-    }
-
-    fn render_media_sniffer(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(SP_MD))
-            .child(
-                div()
-                    .text_size(px(TEXT_SM))
-                    .text_color(theme.text_secondary)
-                    .child("Intercepted network streams (clicking Download queues and persists to SQLite):"),
-            )
-            .children(self.detected_media.iter().enumerate().map(|(i, media)| {
-                let title = media.title_hint.clone();
-                let url = media.url.clone();
-                let format_label = format!(
-                    "{} · {}",
-                    media.media_type.badge(),
-                    media.quality_hint.as_deref().unwrap_or("Auto")
-                );
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SP_SM))
-                    .p(px(SP_MD))
-                    .rounded(px(RADIUS_MD))
-                    .bg(theme.card_bg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme.badge_bg)
-                                    .text_size(px(TEXT_XS))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme.status_active)
-                                    .child(media.media_type.badge()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_XS))
-                                    .text_color(theme.text_secondary)
-                                    .child(
-                                        media
-                                            .size_bytes
-                                            .map(format_bytes)
-                                            .unwrap_or_else(|| "Stream".to_string()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_SM + 1.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(media.title_hint.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_XS))
-                            .text_color(theme.text_muted)
-                            .child(media.quality_hint.clone().unwrap_or_default()),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("btn-sniff-dl-{i}")))
-                            .h(px(30.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(RADIUS_SM))
-                            .bg(theme.accent)
-                            .hover(|s| s.bg(theme.accent_hover))
-                            .cursor_pointer()
-                            .text_size(px(TEXT_SM))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.accent_text)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.enqueue_persisted_download(
-                                        title.clone(),
-                                        url.clone(),
-                                        format_label.clone(),
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child("Add to Queue"),
-                    )
-            }))
-    }
-
-    fn render_quick_queue(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let tasks = self.downloads.read(cx).tasks.clone();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(SP_SM))
-            .child(if tasks.is_empty() {
-                div()
-                    .p(px(SP_MD))
-                    .rounded(px(RADIUS_SM))
-                    .bg(theme.card_bg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_size(px(TEXT_SM))
-                    .text_color(theme.text_secondary)
-                    .child("Queue is empty. Add a download from Home or Media Sniffer.")
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SP_SM))
-                    .children(tasks.into_iter().map(|task| {
-                        let ratio = task.progress_ratio();
-                        let pct = (ratio * 100.0).round() as u32;
-                        let bar_color = match task.status {
-                            DownloadStatus::Downloading | DownloadStatus::Completed => {
-                                theme.status_active
-                            }
-                            DownloadStatus::Muxing | DownloadStatus::Paused => theme.status_warning,
-                            DownloadStatus::Failed(_) => theme.status_error,
-                            DownloadStatus::Queued => theme.text_muted,
-                        };
-
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .p(px(SP_MD))
-                            .rounded(px(RADIUS_SM))
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(task.title),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(5.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.surface_bg)
-                                    .overflow_hidden()
-                                    .child(div().h_full().w(relative(ratio)).bg(bar_color)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_size(px(TEXT_XS))
-                                    .text_color(theme.text_secondary)
-                                    .child(format!("{} · {pct}%", task.status.label()))
-                                    .child(if task.speed_bytes_per_sec > 0 {
-                                        format_speed(task.speed_bytes_per_sec)
-                                    } else {
-                                        task.format_label
-                                    }),
-                            )
-                    }))
-                    .into_any_element()
-            })
-            .child(
-                div()
-                    .id("btn-open-all-downloads")
-                    .mt(px(SP_SM))
-                    .h(px(32.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS_SM))
-                    .bg(theme.card_bg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .hover(|s| s.bg(theme.card_hover_bg))
-                    .cursor_pointer()
-                    .text_size(px(TEXT_SM))
-                    .text_color(theme.text_primary)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.nav
-                                .update(cx, |nav, cx| nav.navigate(AppRoute::Downloads, cx));
-                        }),
-                    )
-                    .child("Open Full Downloads View →"),
-            )
-    }
-
-    // --- Zone 5: Persistent Bottom Bar (32px Status Bar / 68px Mini-Player) ---
-
-    fn render_bottom_bar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav = self.nav.read(cx);
-        let dl = self.downloads.read(cx);
-        let agg_speed = format_speed(dl.aggregate_speed_bytes_per_sec());
-        let active_count = dl.active_count();
-        let queued_count = dl.queued_or_active_count();
-        let bridge_status = nav.bridge_status.clone();
-        let mini_video = nav.mini_player_video.clone();
-        let is_playing = nav.mini_player_playing;
-
-        if let Some(video) = mini_video {
-            let expand_id = video.id.clone();
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .h(px(68.0))
-                .px(px(SP_LG))
-                .bg(theme.surface_bg)
-                .border_t_1()
-                .border_color(theme.border)
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(SP_MD))
-                        .child(
-                            div()
-                                .w(px(72.0))
-                                .h(px(44.0))
-                                .rounded(px(RADIUS_SM))
-                                .bg(theme.thumb_bg)
-                                .border_1()
-                                .border_color(theme.border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(TEXT_XS))
-                                .text_color(theme.accent)
-                                .child(if is_playing { "▶" } else { "❚❚" }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(TEXT_SM + 1.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.text_primary)
-                                        .child(video.title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(TEXT_XS))
-                                        .text_color(theme.text_secondary)
-                                        .child(format!(
-                                            "{} · {}",
-                                            video.channel_name,
-                                            if is_playing { "Playing" } else { "Paused" }
-                                        )),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(SP_SM))
-                        .child(
-                            div()
-                                .id("btn-mini-playpause")
-                                .px(px(SP_MD))
-                                .h(px(32.0))
-                                .flex()
-                                .items_center()
-                                .rounded(px(RADIUS_SM))
-                                .bg(theme.accent)
-                                .hover(|s| s.bg(theme.accent_hover))
-                                .cursor_pointer()
-                                .text_size(px(TEXT_SM))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.accent_text)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.nav.update(cx, |nav, cx| {
-                                            nav.toggle_mini_player_playback(cx);
-                                        });
-                                    }),
-                                )
-                                .child(if is_playing { "Pause" } else { "Play" }),
-                        )
-                        .child(
-                            div()
-                                .id("btn-mini-expand")
-                                .px(px(SP_MD))
-                                .h(px(32.0))
-                                .flex()
-                                .items_center()
-                                .rounded(px(RADIUS_SM))
-                                .bg(theme.card_bg)
-                                .border_1()
-                                .border_color(theme.border)
-                                .hover(|s| s.bg(theme.card_hover_bg))
-                                .cursor_pointer()
-                                .text_size(px(TEXT_SM))
-                                .text_color(theme.text_primary)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        let id = expand_id.clone();
-                                        this.nav.update(cx, |nav, cx| {
-                                            nav.navigate(AppRoute::Watch(id), cx);
-                                        });
-                                    }),
-                                )
-                                .child("Expand"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-mini-close")
-                                .px(px(10.0))
-                                .h(px(32.0))
-                                .flex()
-                                .items_center()
-                                .rounded(px(RADIUS_SM))
-                                .bg(theme.card_bg)
-                                .hover(|s| s.bg(theme.card_hover_bg))
-                                .cursor_pointer()
-                                .text_size(px(TEXT_SM))
-                                .text_color(theme.text_secondary)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.nav
-                                            .update(cx, |nav, cx| nav.close_mini_player(cx));
-                                    }),
-                                )
-                                .child("✕"),
-                        ),
-                )
-                .child(self.render_speed_pill(agg_speed, active_count, queued_count, theme, cx))
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .h(px(32.0))
-                .px(px(SP_MD))
-                .bg(theme.surface_bg)
-                .border_t_1()
-                .border_color(theme.border)
-                .flex_shrink_0()
-                .child(self.render_speed_pill(agg_speed, active_count, queued_count, theme, cx))
-                .child(
-                    div()
-                        .id("btn-status-tokio-pill")
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .hover(|s| s.bg(theme.card_bg))
-                        .cursor_pointer()
-                        .text_size(px(TEXT_XS))
-                        .text_color(theme.text_secondary)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.trigger_tokio_smoke_test(cx)),
-                        )
-                        .child(
-                            div()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .rounded(px(999.0))
-                                .bg(theme.status_active),
-                        )
-                        .child(bridge_status),
-                )
-                .into_any_element()
-        }
-    }
-
-    fn render_speed_pill(
-        &self,
-        agg_speed: String,
-        active_count: usize,
-        queued_count: usize,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let label = if active_count > 0 {
-            format!("↓ {agg_speed} · {active_count} active")
-        } else if queued_count > 0 {
-            format!("↓ Idle · {queued_count} queued")
-        } else {
-            "↓ Idle · 0 active".to_string()
-        };
-
-        div()
-            .id("btn-status-queue-pill")
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(8.0))
-            .py(px(2.0))
-            .rounded(px(4.0))
-            .hover(|s| s.bg(theme.card_bg))
-            .cursor_pointer()
-            .text_size(px(TEXT_XS))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(theme.text_primary)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    let is_queue =
-                        matches!(this.nav.read(cx).inspector, InspectorMode::QuickQueue);
-                    this.nav.update(cx, |nav, cx| {
-                        if is_queue {
-                            nav.close_inspector(cx);
-                        } else {
-                            nav.set_inspector(InspectorMode::QuickQueue, cx);
-                        }
-                    });
-                }),
-            )
-            .child(label)
-    }
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *Theme::global(cx);
         let nav = self.nav.read(cx);
         let inspector = nav.inspector.clone();
         let toasts = nav.toasts.clone();
+        let is_watch_fullscreen = window.is_fullscreen() && matches!(nav.route, AppRoute::Watch(_));
+        let is_browser_route = matches!(nav.route, AppRoute::Browser);
+        let is_speed_dial = self
+            .browser
+            .read(cx)
+            .active_tab()
+            .map(|t| t.is_speed_dial())
+            .unwrap_or(true);
+
+        if is_watch_fullscreen || !is_browser_route || is_speed_dial {
+            if let Ok(mut host) = self.browser_host.try_borrow_mut() {
+                host.sync_viewport(window, None, None, None, false);
+            }
+        }
 
         div()
             .id("media-hub-root")
@@ -3624,13 +2673,48 @@ impl Render for AppShell {
             .on_action(cx.listener(Self::on_close_inspector))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_open_downloads))
+            .on_action(cx.listener(Self::on_player_toggle_play_pause))
+            .on_action(cx.listener(Self::on_player_seek_back))
+            .on_action(cx.listener(Self::on_player_seek_fwd))
+            .on_action(cx.listener(Self::on_player_toggle_mute))
+            .on_action(cx.listener(Self::on_player_toggle_theater))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                if let Some(drag) = &this.scrollbar_drag {
+                    let dy = (event.position.y / px(1.0)) - drag.start_mouse_y;
+                    let next_scroll_y = (drag.start_scroll_y
+                        + (dy / drag.track_travel) * drag.max_offset_y)
+                        .clamp(0.0, drag.max_offset_y);
+                    let cur_x = drag.handle.offset().x;
+                    drag.handle.set_offset(point(cur_x, px(-next_scroll_y)));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(theme.canvas_bg)
             .text_color(theme.text_primary)
-            .child(self.render_omni_bar(theme, cx))
+            .when(!is_watch_fullscreen, |el| {
+                el.child(self.render_titlebar(theme, window, cx))
+                    .child(self.render_omni_bar(theme, window, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -3638,13 +2722,17 @@ impl Render for AppShell {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .child(self.render_sidebar(theme, cx))
-                    .child(self.render_main_stage(theme, cx))
-                    .when(inspector.is_open(), |el| {
+                    .when(!is_watch_fullscreen, |el| {
+                        el.child(self.render_sidebar(theme, cx))
+                    })
+                    .child(self.render_main_stage(theme, window, cx))
+                    .when(!is_watch_fullscreen && inspector.is_open(), |el| {
                         el.child(self.render_inspector_drawer(&inspector, theme, cx))
                     }),
             )
-            .child(self.render_bottom_bar(theme, cx))
+            .when(!is_watch_fullscreen, |el| {
+                el.child(self.render_bottom_bar(theme, cx))
+            })
             .when(!toasts.is_empty(), |el| {
                 el.child(
                     div()
@@ -3684,9 +2772,50 @@ impl Render for AppShell {
     }
 }
 
-fn now_unix_secs() -> i64 {
+pub(crate) fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn pick_preferred_format<'a>(
+    formats: &'a [StreamFormat],
+    preferred_quality: &str,
+) -> Option<&'a StreamFormat> {
+    let pref = preferred_quality.to_ascii_lowercase();
+    let target_h: Option<u32> = if pref.contains("4k") || pref.contains("2160") {
+        Some(2160)
+    } else if pref.contains("1440") {
+        Some(1440)
+    } else if pref.contains("1080") {
+        Some(1080)
+    } else if pref.contains("720") {
+        Some(720)
+    } else if pref.contains("480") {
+        Some(480)
+    } else {
+        None
+    };
+
+    if let Some(h) = target_h {
+        if let Some(exact) = formats
+            .iter()
+            .find(|f| !f.is_audio_only && f.height == Some(h))
+        {
+            return Some(exact);
+        }
+        if let Some(best_under) = formats
+            .iter()
+            .filter(|f| !f.is_audio_only && f.height.unwrap_or(0) <= h)
+            .max_by_key(|f| f.height.unwrap_or(0))
+        {
+            return Some(best_under);
+        }
+    }
+
+    formats
+        .iter()
+        .find(|f| !f.is_audio_only)
+        .or_else(|| formats.first())
 }

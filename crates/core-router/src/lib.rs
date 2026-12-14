@@ -1,4 +1,4 @@
-use core_types::RouteAction;
+use core_types::{MediaPlatform, RouteAction};
 use url::Url;
 
 const DIRECT_MEDIA_EXTENSIONS: &[&str] = &[".mp4", ".m3u8", ".mpd", ".webm", ".mkv"];
@@ -50,6 +50,35 @@ pub fn classify_input(input: &str) -> RouteAction {
 
     // 4. Any other valid HTTP(S) URL -> Universal Browser with sniffer.
     RouteAction::OpenInBrowserSniffer(trimmed.to_string())
+}
+
+/// Maps a URL's domain to a `MediaPlatform` (YouTube, TikTok, Instagram, X, Facebook, Reddit, Twitch, or Generic).
+pub fn detect_platform(url: &str) -> MediaPlatform {
+    let Ok(parsed) = Url::parse(url.trim()) else {
+        return MediaPlatform::Generic;
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return MediaPlatform::Generic;
+    };
+    let matches_domain = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+
+    if matches_domain("youtube.com") || matches_domain("youtu.be") {
+        MediaPlatform::YouTube
+    } else if matches_domain("tiktok.com") {
+        MediaPlatform::TikTok
+    } else if matches_domain("instagram.com") {
+        MediaPlatform::Instagram
+    } else if matches_domain("x.com") || matches_domain("twitter.com") || matches_domain("t.co") {
+        MediaPlatform::X
+    } else if matches_domain("facebook.com") || matches_domain("fb.watch") || matches_domain("fb.com") {
+        MediaPlatform::Facebook
+    } else if matches_domain("reddit.com") || matches_domain("redd.it") {
+        MediaPlatform::Reddit
+    } else if matches_domain("twitch.tv") {
+        MediaPlatform::Twitch
+    } else {
+        MediaPlatform::Generic
+    }
 }
 
 fn is_youtube_host(host: &str) -> bool {
@@ -180,6 +209,38 @@ mod tests {
         assert_eq!(
             classify_input("ftp://files.example.com/video.mp4"),
             RouteAction::SearchYouTube("ftp://files.example.com/video.mp4".to_string())
+        );
+    }
+
+    #[test]
+    fn detects_social_and_generic_platforms() {
+        assert_eq!(
+            detect_platform("https://www.tiktok.com/@creator/video/123"),
+            MediaPlatform::TikTok
+        );
+        assert_eq!(
+            detect_platform("https://www.instagram.com/reel/abc123/"),
+            MediaPlatform::Instagram
+        );
+        assert_eq!(
+            detect_platform("https://x.com/user/status/123456"),
+            MediaPlatform::X
+        );
+        assert_eq!(
+            detect_platform("https://fb.watch/xyz/"),
+            MediaPlatform::Facebook
+        );
+        assert_eq!(
+            detect_platform("https://www.reddit.com/r/rust/comments/abc/"),
+            MediaPlatform::Reddit
+        );
+        assert_eq!(
+            detect_platform("https://www.twitch.tv/videos/98765"),
+            MediaPlatform::Twitch
+        );
+        assert_eq!(
+            detect_platform("https://vimeo.com/12345678"),
+            MediaPlatform::Generic
         );
     }
 }
