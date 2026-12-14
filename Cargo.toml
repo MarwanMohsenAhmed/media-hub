@@ -21,7 +21,11 @@ mh-storage = { path = "engines/mh-storage" }
 mh-thumbnails = { path = "engines/mh-thumbnails" }
 mh-tools = { path = "engines/mh-tools" }
 mh-youtube = { path = "engines/mh-youtube" }
-rustypipe = { version = "0.11.4", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+# Pinned to an upstream git revision: crates.io 0.11.4 (Apr 2025)
+# misparses channel subscriber counts and can panic fetching
+# visitor data; both are fixed upstream but unreleased. Return to
+# a version pin once a fixed release is published.
+rustypipe = { git = "https://codeberg.org/ThetaDev/rustypipe", rev = "c93bafd8416843fc68251f9ce8830a89504c185e", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
