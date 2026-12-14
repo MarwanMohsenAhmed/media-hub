@@ -1,16 +1,25 @@
 [workspace]
 resolver = "2"
-members = ["engines/mh-router"]
+members = ["engines/mh-router", "engines/mh-tools"]
 
 [workspace.package]
 version = "3.0.0"
 edition = "2024"
 
 [workspace.dependencies]
+async-channel = "2"
+directories = "6"
+futures-util = "0.3"
 mh-router = { path = "engines/mh-router" }
+mh-tools = { path = "engines/mh-tools" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream"] }
 serde = { version = "1", features = ["derive"] }
-url = "2"
+tar = "0.4"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util", "net", "process"] }
+url = "2"
+xz2 = "0.1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3
@@ -18,8 +27,10 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
-# mh-router and thiserror are pinned ahead of the phases that consume
-# them (apps compose engines; later engines use thiserror). Drop this
-# allow once every pin has a consumer.
+# Engine pins (mh-router, mh-tools) are consumed by apps in later
+# phases, and mh-tools declares its download/archive dependencies
+# ahead of the install logic in Task 2.3. Drop these allows once
+# every pin and declared dependency has a real consumer.
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"
+unused_dependencies = "allow"

@@ -1,0 +1,277 @@
+//! MediaHub tools engine: detects and installs the external tools
+//! MediaHub relies on (`yt-dlp`, `ffmpeg`, and `deno`).
+//!
+//! Standalone by design: this crate must never depend on any other
+//! workspace crate. Only apps may compose engines together.
+//!
+//! Task 2.1 defines the public API. Real detection (PATH search and
+//! version probing) lands in [`detect`] in Task 2.2, and downloading
+//! plus archive extraction lands in [`install`] in Task 2.3.
+
+pub mod detect;
+pub mod install;
+
+use std::path::{Path, PathBuf};
+
+use async_channel::Sender;
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Errors from detecting or installing an external tool.
+#[derive(Debug, Error)]
+pub enum ToolError {
+    #[error("network error while fetching tool: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("file error while handling tool: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("tool archive error: {0}")]
+    Archive(String),
+    #[error("unsupported platform: {0}")]
+    UnsupportedPlatform(&'static str),
+}
+
+/// One external tool MediaHub can detect and manage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ToolKind {
+    YtDlp,
+    Ffmpeg,
+    Deno,
+}
+
+impl ToolKind {
+    /// Name shown to the user.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ToolKind::YtDlp => "yt-dlp",
+            ToolKind::Ffmpeg => "FFmpeg",
+            ToolKind::Deno => "Deno",
+        }
+    }
+
+    /// Executable file name on this platform (`.exe` on Windows).
+    pub fn executable_name(self) -> &'static str {
+        match (self, cfg!(windows)) {
+            (ToolKind::YtDlp, true) => "yt-dlp.exe",
+            (ToolKind::YtDlp, false) => "yt-dlp",
+            (ToolKind::Ffmpeg, true) => "ffmpeg.exe",
+            (ToolKind::Ffmpeg, false) => "ffmpeg",
+            (ToolKind::Deno, true) => "deno.exe",
+            (ToolKind::Deno, false) => "deno",
+        }
+    }
+
+    /// One plain sentence explaining the tool to a normal user.
+    pub fn purpose(self) -> &'static str {
+        match self {
+            ToolKind::YtDlp => {
+                "Fetches video and audio information and downloads media from supported sites."
+            }
+            ToolKind::Ffmpeg => "Merges, converts, and fixes audio and video files.",
+            ToolKind::Deno => "Runs small web scripts some sites need before media can be fetched.",
+        }
+    }
+}
+
+/// What is known about one tool on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolInfo {
+    pub kind: ToolKind,
+    pub path: Option<PathBuf>,
+    pub version: Option<String>,
+    /// True when the copy in use is the one MediaHub manages in its
+    /// own bin directory, rather than one the user already had.
+    pub is_managed: bool,
+}
+
+impl ToolInfo {
+    /// Ready to use: an executable was found for this tool.
+    pub fn is_ready(&self) -> bool {
+        self.path.is_some()
+    }
+}
+
+/// The state of the whole toolchain at one moment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolchainSnapshot {
+    pub ytdlp: Option<ToolInfo>,
+    pub ffmpeg: Option<ToolInfo>,
+    pub deno: Option<ToolInfo>,
+}
+
+impl ToolchainSnapshot {
+    pub fn ytdlp_path(&self) -> Option<&Path> {
+        self.ytdlp.as_ref().and_then(|info| info.path.as_deref())
+    }
+
+    pub fn ffmpeg_path(&self) -> Option<&Path> {
+        self.ffmpeg.as_ref().and_then(|info| info.path.as_deref())
+    }
+
+    pub fn deno_path(&self) -> Option<&Path> {
+        self.deno.as_ref().and_then(|info| info.path.as_deref())
+    }
+
+    /// The essential tools are present. Deno is optional, so it does
+    /// not block readiness.
+    pub fn all_ready(&self) -> bool {
+        let ready = |info: &Option<ToolInfo>| info.as_ref().is_some_and(ToolInfo::is_ready);
+        ready(&self.ytdlp) && ready(&self.ffmpeg)
+    }
+}
+
+/// One progress update while a tool is being installed or updated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstallProgress {
+    pub tool: ToolKind,
+    /// Completion fraction from `0.0` to `1.0`.
+    pub fraction: f32,
+    pub message: String,
+    pub done: bool,
+}
+
+/// Owns the managed bin directory and answers toolchain questions.
+#[derive(Debug, Clone)]
+pub struct ToolManager {
+    bin_dir: PathBuf,
+}
+
+impl ToolManager {
+    /// Manager using the platform default bin directory.
+    pub fn new_default() -> Self {
+        Self::with_bin_dir(default_bin_dir())
+    }
+
+    pub fn with_bin_dir(bin_dir: PathBuf) -> Self {
+        Self { bin_dir }
+    }
+
+    pub fn bin_dir(&self) -> &Path {
+        &self.bin_dir
+    }
+
+    /// Locate a tool. Task 2.1 checks the managed bin directory only;
+    /// PATH search arrives with real detection in Task 2.2.
+    pub fn find(&self, kind: ToolKind) -> Option<PathBuf> {
+        detect::find_managed(&self.bin_dir, kind)
+    }
+
+    /// Probe all three tools concurrently.
+    pub async fn inspect_all(&self) -> ToolchainSnapshot {
+        let (ytdlp, ffmpeg, deno) = tokio::join!(
+            detect::inspect(&self.bin_dir, ToolKind::YtDlp),
+            detect::inspect(&self.bin_dir, ToolKind::Ffmpeg),
+            detect::inspect(&self.bin_dir, ToolKind::Deno),
+        );
+        ToolchainSnapshot {
+            ytdlp,
+            ffmpeg,
+            deno,
+        }
+    }
+
+    /// Install or update a tool in the managed bin directory,
+    /// reporting progress when a channel is provided. The real
+    /// download and extraction lands in Task 2.3.
+    pub async fn install_or_update(
+        &self,
+        kind: ToolKind,
+        progress: Option<Sender<InstallProgress>>,
+    ) -> Result<ToolInfo, ToolError> {
+        install::install_or_update(&self.bin_dir, kind, progress).await
+    }
+}
+
+/// Default directory for tools MediaHub manages itself, inside the
+/// platform local data directory for the app.
+pub fn default_bin_dir() -> PathBuf {
+    ProjectDirs::from("com", "MediaHub", "MediaHubV3")
+        .map(|dirs| dirs.data_local_dir().join("bin"))
+        .unwrap_or_else(|| PathBuf::from("bin"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(kind: ToolKind, ready: bool) -> Option<ToolInfo> {
+        Some(ToolInfo {
+            kind,
+            path: ready.then(|| PathBuf::from(kind.executable_name())),
+            version: None,
+            is_managed: ready,
+        })
+    }
+
+    #[test]
+    fn tool_names_and_purposes() {
+        assert_eq!(ToolKind::YtDlp.display_name(), "yt-dlp");
+        assert_eq!(ToolKind::Ffmpeg.display_name(), "FFmpeg");
+        assert_eq!(ToolKind::Deno.display_name(), "Deno");
+        for kind in [ToolKind::YtDlp, ToolKind::Ffmpeg, ToolKind::Deno] {
+            assert!(!kind.purpose().is_empty());
+            if cfg!(windows) {
+                assert!(kind.executable_name().ends_with(".exe"));
+            } else {
+                assert!(!kind.executable_name().contains('.'));
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_readiness_ignores_deno() {
+        let snapshot = ToolchainSnapshot {
+            ytdlp: info(ToolKind::YtDlp, true),
+            ffmpeg: info(ToolKind::Ffmpeg, true),
+            deno: info(ToolKind::Deno, false),
+        };
+        assert!(snapshot.all_ready());
+        assert!(snapshot.ytdlp_path().is_some());
+        assert!(snapshot.ffmpeg_path().is_some());
+        assert!(snapshot.deno_path().is_none());
+
+        let missing_ffmpeg = ToolchainSnapshot {
+            ffmpeg: info(ToolKind::Ffmpeg, false),
+            ..snapshot
+        };
+        assert!(!missing_ffmpeg.all_ready());
+        assert!(!ToolchainSnapshot::default().all_ready());
+    }
+
+    #[test]
+    fn default_bin_dir_ends_with_bin() {
+        assert!(default_bin_dir().ends_with("bin"));
+    }
+
+    #[tokio::test]
+    async fn find_and_inspect_managed_tool() {
+        let dir = std::env::temp_dir().join(format!("mh-tools-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(ToolKind::YtDlp.executable_name());
+        std::fs::write(&exe, b"fake").unwrap();
+
+        let manager = ToolManager::with_bin_dir(dir.clone());
+        assert_eq!(manager.bin_dir(), dir.as_path());
+        assert_eq!(manager.find(ToolKind::YtDlp), Some(exe));
+        assert_eq!(manager.find(ToolKind::Ffmpeg), None);
+
+        let snapshot = manager.inspect_all().await;
+        assert!(snapshot.ytdlp_path().is_some());
+        assert!(!snapshot.all_ready());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_stub_reports_progress_and_errors() {
+        let (sender, receiver) = async_channel::bounded(4);
+        let manager = ToolManager::with_bin_dir(PathBuf::from("bin"));
+        let result = manager
+            .install_or_update(ToolKind::YtDlp, Some(sender))
+            .await;
+        assert!(matches!(result, Err(ToolError::Archive(_))));
+        let progress = receiver.recv().await.unwrap();
+        assert_eq!(progress.tool, ToolKind::YtDlp);
+        assert!(!progress.done);
+    }
+}

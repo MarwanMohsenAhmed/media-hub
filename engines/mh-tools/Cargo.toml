@@ -1,0 +1,19 @@
+[package]
+name = "mh-tools"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+directories.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+xz2.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true
