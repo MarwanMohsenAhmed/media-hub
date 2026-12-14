@@ -618,6 +618,7 @@ mod tests {
             enable_ytdlp_fallback: false,
             auto_check_updates: false,
             auto_update_tools: false,
+            onboarding_completed: true,
         };
         storage.save_settings(&updated).await.unwrap();
 

@@ -697,6 +697,34 @@ fn app_updates_section(
                 )
                 .into_any_element(),
             ),
+            setting_row(
+                "Welcome & Setup Tour",
+                "Replay the first-run engine check, app basics, and Universal Browser guide.",
+                is_narrow,
+                theme,
+                div()
+                    .id("btn-replay-onboarding")
+                    .h(px(32.0))
+                    .px(px(14.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(theme.surface_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .hover(move |s| s.bg(theme.card_hover_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(TEXT_XS))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.onboarding_step = Some(1);
+                        cx.notify();
+                    }))
+                    .child("Show Welcome Tour")
+                    .into_any_element(),
+            ),
         ],
     )
     .into_any_element()

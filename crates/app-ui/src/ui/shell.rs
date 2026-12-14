@@ -109,6 +109,7 @@ pub struct AppShell {
     pub doctor_report: Option<DoctorReport>,
     pub doctor_running: bool,
     pub app_update: AppUpdateState,
+    pub onboarding_step: Option<u8>,
     pub main_stage_scroll: ScrollHandle,
     pub inspector_scroll: ScrollHandle,
     pub home_scroll: UniformListScrollHandle,
@@ -132,6 +133,11 @@ impl AppShell {
     ) -> Self {
         let initial_dark = hydration.settings.dark_mode;
         let initial_dl_dir = hydration.settings.download_dir.clone();
+        let initial_onboarding_step = if !hydration.settings.onboarding_completed {
+            Some(1)
+        } else {
+            None
+        };
 
         let nav = cx.new(|_| NavStore::new(initial_dark));
         let settings = cx.new(|_| SettingsStore::new(hydration.settings));
@@ -240,6 +246,7 @@ impl AppShell {
             doctor_report: None,
             doctor_running: false,
             app_update: AppUpdateState::Idle,
+            onboarding_step: initial_onboarding_step,
             main_stage_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
             home_scroll: UniformListScrollHandle::new(),
@@ -257,6 +264,15 @@ impl AppShell {
         shell.load_home_feed(FeedCategory::Trending, false, cx);
         shell.run_startup_auto_updates(cx);
         shell
+    }
+
+    pub fn complete_onboarding(&mut self, cx: &mut Context<Self>) {
+        self.onboarding_step = None;
+        self.mutate_and_save_settings(
+            |s| s.onboarding_completed = true,
+            "Welcome setup complete",
+            cx,
+        );
     }
 
     fn start_ipc_loop(
@@ -2876,7 +2892,7 @@ impl Render for AppShell {
             .map(|t| t.is_speed_dial())
             .unwrap_or(true);
 
-        if is_watch_fullscreen || !is_browser_route || is_speed_dial {
+        if self.onboarding_step.is_some() || is_watch_fullscreen || !is_browser_route || is_speed_dial {
             if let Ok(mut host) = self.browser_host.try_borrow_mut() {
                 host.sync_viewport(window, None, None, None, false);
             }
@@ -2984,6 +3000,9 @@ impl Render for AppShell {
                                 )
                         })),
                 )
+            })
+            .when_some(self.onboarding_step, |el, step| {
+                el.child(self.render_onboarding_modal(step, theme, cx))
             })
     }
 }

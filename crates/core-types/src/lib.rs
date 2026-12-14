@@ -268,6 +268,8 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default = "default_true")]
     pub auto_update_tools: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 fn default_true() -> bool {
@@ -297,6 +299,7 @@ impl Default for AppSettings {
             enable_ytdlp_fallback: true,
             auto_check_updates: true,
             auto_update_tools: true,
+            onboarding_completed: false,
         }
     }
 }
