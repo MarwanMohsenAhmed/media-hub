@@ -1,7 +1,7 @@
 //! Application shell: omni-bar routing, download event
 //! listening with persistence, and the 3-zone layout (top bar,
-//! sidebar + stage, toast). Stage views are placeholders until
-//! Phases 9-11 fill each one in.
+//! sidebar + stage, toast). All nine stage views are real; see ui/views.
+//! 
 
 use gpui::{Context, Entity, FocusHandle, Focusable, Window, actions, div, prelude::*, px};
 use mh_downloader::types::{DownloadJob, DownloadRequest, QualityPreset};
