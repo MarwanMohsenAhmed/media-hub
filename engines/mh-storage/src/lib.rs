@@ -330,7 +330,22 @@ fn backup_database_files(path: &Path) -> Result<(), StorageError> {
         let source = PathBuf::from(format!("{}{suffix}", path.display()));
         if source.exists() {
             let target = PathBuf::from(format!("{}.bak-{stamp}{suffix}", path.display()));
-            std::fs::rename(&source, &target)?;
+            // Windows keeps file handles briefly after pool close;
+            // retry the rename instead of failing recovery.
+            let mut attempt = 0;
+            loop {
+                match std::fs::rename(&source, &target) {
+                    Ok(()) => break,
+                    Err(error) if attempt < 20 => {
+                        attempt += 1;
+                        std::thread::sleep(Duration::from_millis(100));
+                        if attempt == 20 {
+                            return Err(error.into());
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
         }
     }
     Ok(())
@@ -590,8 +605,9 @@ mod tests {
             reopened.recent_searches(10).await.unwrap(),
             ["persisted".to_string()]
         );
+        reopened.pool.close().await;
         drop(reopened);
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -621,6 +637,7 @@ mod tests {
         let recovered = StorageEngine::open(&path).await.unwrap();
         assert!(recovered.recent_searches(10).await.unwrap().is_empty());
         recovered.record_search("new build").await.unwrap();
+        recovered.pool.close().await;
         drop(recovered);
 
         let backups: Vec<_> = std::fs::read_dir(&dir)
@@ -629,7 +646,7 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".bak-"))
             .collect();
         assert!(!backups.is_empty(), "old database must be preserved");
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
