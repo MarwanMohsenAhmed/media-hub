@@ -16,12 +16,13 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 
 /// Largest thumbnail payload accepted: 10 MiB. Anything bigger is
 /// almost certainly not a thumbnail, and rejecting it protects RAM
 /// and disk from a bad URL.
 const MAX_THUMBNAIL_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_CONCURRENT_FETCHES: usize = 6;
 
 /// Errors from fetching or caching a thumbnail.
 #[derive(Debug, Error)]
@@ -47,6 +48,9 @@ pub struct ThumbnailEngine {
     cache_dir: PathBuf,
     http: reqwest::Client,
     in_flight: Arc<Mutex<HashMap<String, broadcast::Sender<SharedResult>>>>,
+    /// Caps parallel thumbnail downloads so a fresh grid cannot
+    /// saturate network and CPU on weak devices.
+    fetch_slots: Arc<Semaphore>,
 }
 
 impl ThumbnailEngine {
@@ -63,6 +67,7 @@ impl ThumbnailEngine {
             cache_dir,
             http,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            fetch_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES)),
         })
     }
 
@@ -136,7 +141,12 @@ impl ThumbnailEngine {
             Role::Primary(sender) => sender,
         };
 
-        let result = self.fetch_and_store(trimmed, &target).await;
+        let result = {
+            // Waiters above never consume a slot; only the primary
+            // fetcher does, and only while bytes are moving.
+            let _permit = self.fetch_slots.acquire().await;
+            self.fetch_and_store(trimmed, &target).await
+        };
 
         {
             let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());

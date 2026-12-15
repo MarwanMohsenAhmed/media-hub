@@ -3,10 +3,9 @@
 //! engine; this entity only mirrors per-URL state for rendering
 //! and notifies when a fetch lands.
 
-#![allow(dead_code)] // Foundation: consumed by feed/search screens.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{Context, Entity};
 use mh_thumbnails::ThumbnailEngine;
@@ -23,6 +22,10 @@ pub enum ThumbState {
 pub struct ThumbCache {
     engine: ThumbnailEngine,
     states: HashMap<String, ThumbState>,
+    /// True while a batched notify is already scheduled, so a
+    /// grid of thumbnails landing together repaints once, not
+    /// once per image.
+    notify_scheduled: bool,
 }
 
 pub type ThumbCacheEntity = Entity<ThumbCache>;
@@ -32,6 +35,7 @@ impl ThumbCache {
         Self {
             engine,
             states: HashMap::new(),
+            notify_scheduled: false,
         }
     }
 
@@ -63,9 +67,26 @@ impl ThumbCache {
                     Err(_) => ThumbState::Failed,
                 };
                 cache.states.insert(key, state);
-                cx.notify();
+                cache.schedule_batched_notify(cx);
             },
         );
         ThumbState::Loading
+    }
+
+    fn schedule_batched_notify(&mut self, cx: &mut Context<Self>) {
+        if self.notify_scheduled {
+            return;
+        }
+        self.notify_scheduled = true;
+        cx.spawn(async move |cache, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+            let _ = cache.update(cx, |cache, cx| {
+                cache.notify_scheduled = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
