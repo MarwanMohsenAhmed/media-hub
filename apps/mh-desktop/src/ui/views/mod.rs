@@ -2,6 +2,7 @@
 //! AppShell controllers; fetching lives in the engines.
 
 pub mod channel;
+pub mod downloads;
 pub mod home;
 pub mod playlist;
 pub mod search;

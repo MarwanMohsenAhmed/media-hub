@@ -65,6 +65,27 @@ pub struct Strings {
     pub inspecting_url: &'static str,
     pub try_direct_download: &'static str,
     pub exact_formats: &'static str,
+    pub downloads_title: &'static str,
+    pub open_downloads_folder: &'static str,
+    pub tab_all: &'static str,
+    pub tab_active: &'static str,
+    pub tab_completed: &'static str,
+    pub downloads_empty: &'static str,
+    pub status_queued: &'static str,
+    pub status_downloading: &'static str,
+    pub status_merging: &'static str,
+    pub status_paused: &'static str,
+    pub status_completed: &'static str,
+    pub status_cancelled: &'static str,
+    pub status_failed: &'static str,
+    pub merging_message: &'static str,
+    pub pause: &'static str,
+    pub resume: &'static str,
+    pub retry_download: &'static str,
+    pub cancel: &'static str,
+    pub play: &'static str,
+    pub open_folder: &'static str,
+    pub remove: &'static str,
 }
 
 impl Global for Strings {}
@@ -117,6 +138,27 @@ impl Strings {
             inspecting_url: "Inspecting link with yt-dlp...",
             try_direct_download: "Try Direct Download Anyway",
             exact_formats: "Exact formats",
+            downloads_title: "Downloads",
+            open_downloads_folder: "Open Downloads Folder",
+            tab_all: "All",
+            tab_active: "Active",
+            tab_completed: "Completed",
+            downloads_empty: "Nothing here yet. Downloads you start will appear in this list.",
+            status_queued: "Queued",
+            status_downloading: "Downloading",
+            status_merging: "Merging",
+            status_paused: "Paused",
+            status_completed: "Completed",
+            status_cancelled: "Cancelled",
+            status_failed: "Failed",
+            merging_message: "Merging video and audio...",
+            pause: "Pause",
+            resume: "Resume",
+            retry_download: "Retry",
+            cancel: "Cancel",
+            play: "Play",
+            open_folder: "Folder",
+            remove: "Remove",
             categories: [
                 "Trending",
                 "Music",
@@ -137,6 +179,19 @@ impl Strings {
     // order can change per language.
     pub fn results_for(&self, query: &str) -> String {
         format!("Results for \u{201c}{query}\u{201d}")
+    }
+    pub fn tab_count(&self, label: &str, count: usize) -> String {
+        format!("{label} ({count})")
+    }
+    pub fn download_telemetry(
+        &self,
+        pct: f32,
+        speed: &str,
+        downloaded: &str,
+        total: &str,
+        eta_secs: u64,
+    ) -> String {
+        format!("{pct:.1}% \u{b7} {speed} \u{b7} {downloaded} / {total} \u{b7} ETA {eta_secs}s")
     }
     pub fn download_preset(&self, label: &str) -> String {
         format!("Download {label}")

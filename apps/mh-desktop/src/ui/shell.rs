@@ -402,6 +402,37 @@ impl AppShell {
         );
     }
 
+    pub fn pause_download(&mut self, id: String, cx: &mut Context<Self>) {
+        let downloader = Engines::global(cx).downloader.clone();
+        TokioBridge::spawn_detached(cx, async move {
+            let _ = downloader.pause(&id).await;
+        });
+    }
+
+    pub fn resume_download(&mut self, id: String, cx: &mut Context<Self>) {
+        let downloader = Engines::global(cx).downloader.clone();
+        TokioBridge::spawn_detached(cx, async move {
+            let _ = downloader.resume(&id).await;
+        });
+    }
+
+    pub fn cancel_download(&mut self, id: String, cx: &mut Context<Self>) {
+        let downloader = Engines::global(cx).downloader.clone();
+        TokioBridge::spawn_detached(cx, async move {
+            let _ = downloader.cancel(&id).await;
+        });
+    }
+
+    pub fn remove_download(&mut self, id: String, cx: &mut Context<Self>) {
+        self.state.downloads.retain(|job| job.id != id);
+        let engines = Engines::global(cx).clone();
+        TokioBridge::spawn_detached(cx, async move {
+            engines.downloader.remove(&id).await;
+            let _ = engines.storage.delete_download(&id).await;
+        });
+        cx.notify();
+    }
+
     pub fn toggle_subscription(
         &mut self,
         channel_id: String,
@@ -471,6 +502,7 @@ impl AppShell {
             Route::Channel { .. } => crate::ui::views::channel::render(self, cx),
             Route::Playlist { .. } => crate::ui::views::playlist::render(self, cx),
             Route::Watch { .. } => crate::ui::views::watch::render_watch(self, cx),
+            Route::Downloads => crate::ui::views::downloads::render(self, cx),
             Route::ExternalUrl { url } => {
                 let url = url.clone();
                 crate::ui::views::watch::render_external(self, &url, cx)
@@ -647,4 +679,10 @@ impl Render for AppShell {
 /// handler (browser for links, player/file manager for paths).
 pub fn open_external_in_os(target: &str) {
     let _ = open::that(target);
+}
+
+/// Open a file or folder with the operating system's default
+/// handler (player for media, file manager for folders).
+pub fn open_path_in_os(path: &std::path::Path) {
+    let _ = open::that(path);
 }
