@@ -142,12 +142,20 @@ pub enum EnsureOutcome {
     Installed(ToolInfo),
     /// Was present but outdated; patched/updated in place.
     Updated(ToolInfo),
+    /// A download is needed but this tool is not critical
+    /// (FFmpeg/Deno) and approval was not given; nothing was
+    /// downloaded. yt-dlp is the critical tool and updates
+    /// without asking because extractors break constantly.
+    NeedsApproval(ToolInfo),
 }
 
 impl EnsureOutcome {
     pub fn info(&self) -> &ToolInfo {
         match self {
-            Self::AlreadyReady(info) | Self::Installed(info) | Self::Updated(info) => info,
+            Self::AlreadyReady(info)
+            | Self::Installed(info)
+            | Self::Updated(info)
+            | Self::NeedsApproval(info) => info,
         }
     }
 }
@@ -220,9 +228,17 @@ impl ToolManager {
         &self,
         kind: ToolKind,
         progress: Option<Sender<InstallProgress>>,
+        approved: bool,
     ) -> Result<EnsureOutcome, ToolError> {
         let current = detect::inspect_tool(&self.bin_dir, kind).await;
+        // yt-dlp is critical (site extractors break weekly) and
+        // updates freely; FFmpeg and Deno change slowly, so any
+        // download for them needs explicit approval first.
+        let may_download = approved || kind == ToolKind::YtDlp;
         if !current.is_ready() {
+            if !may_download {
+                return Ok(EnsureOutcome::NeedsApproval(current));
+            }
             let info = self.install_or_update(kind, progress).await?;
             return Ok(EnsureOutcome::Installed(info));
         }
@@ -232,6 +248,9 @@ impl ToolManager {
         let installed = current.version.clone().unwrap_or_default();
         if !version_is_older(&installed, &latest) {
             return Ok(EnsureOutcome::AlreadyReady(current));
+        }
+        if !may_download {
+            return Ok(EnsureOutcome::NeedsApproval(current));
         }
         // Outdated: patch the managed copy in place when possible.
         if current.is_managed

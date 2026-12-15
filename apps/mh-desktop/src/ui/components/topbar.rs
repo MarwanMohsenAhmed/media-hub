@@ -183,7 +183,10 @@ pub fn render_topbar(
                         .child(icon(Icon::Refresh, 18., theme.text_primary)),
                 )
                 .child(div().w(px(1.)).h(px(20.)).mr(px(SP_SM)).bg(theme.border))
-                // Windows 11 native-feel caption buttons
+                // Windows 11 native-feel caption buttons. The native
+                // WindowControlArea hitboxes perform min/max/close
+                // themselves; adding on_click handlers double-toggles
+                // maximize so restore never happens.
                 .child(
                     div()
                         .id("win-minimize")
@@ -200,7 +203,6 @@ pub fn render_topbar(
                             MouseButton::Left,
                             cx.listener(|_, _, _, cx| cx.stop_propagation()),
                         )
-                        .on_click(cx.listener(|_, _, window, _| window.minimize_window()))
                         .child(icon(Icon::WindowMinimize, 14., theme.text_primary)),
                 )
                 .child(
@@ -219,7 +221,6 @@ pub fn render_topbar(
                             MouseButton::Left,
                             cx.listener(|_, _, _, cx| cx.stop_propagation()),
                         )
-                        .on_click(cx.listener(|_, _, window, _| window.zoom_window()))
                         .child(icon(
                             if is_maximized {
                                 Icon::WindowRestore
@@ -248,7 +249,6 @@ pub fn render_topbar(
                             MouseButton::Left,
                             cx.listener(|_, _, _, cx| cx.stop_propagation()),
                         )
-                        .on_click(cx.listener(|_, _, window, _| window.remove_window()))
                         .child(icon(Icon::WindowClose, 14., theme.text_primary)),
                 ),
         )

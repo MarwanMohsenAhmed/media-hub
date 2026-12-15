@@ -192,7 +192,7 @@ async fn setup() -> Result<()> {
             }
         });
         let outcome = manager
-            .ensure_tool(kind, Some(sender))
+            .ensure_tool(kind, Some(sender), true)
             .await
             .with_context(|| format!("installing {}", kind.display_name()))?;
         let info = outcome.info().clone();

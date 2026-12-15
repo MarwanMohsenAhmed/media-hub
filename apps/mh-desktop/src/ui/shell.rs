@@ -30,6 +30,7 @@ pub struct AppShell {
     pub folder_input: Entity<TextInput>,
     pub thumbs: ThumbCacheEntity,
     active_fetch: Option<tokio::task::AbortHandle>,
+    pub pending_tool_approval: Option<mh_tools::ToolKind>,
 }
 
 impl Focusable for AppShell {
@@ -64,6 +65,7 @@ impl AppShell {
             folder_input,
             thumbs,
             active_fetch: None,
+            pending_tool_approval: None,
         };
         shell.start_download_event_listener(cx);
         shell.load_feed(FeedCategory::Trending, false, cx);
@@ -637,6 +639,12 @@ impl AppShell {
     }
 
     pub fn install_tool(&mut self, kind: mh_tools::ToolKind, cx: &mut Context<Self>) {
+        // yt-dlp is critical and updates freely; FFmpeg/Deno
+        // downloads need a second confirming click.
+        let approved = self.pending_tool_approval == Some(kind);
+        if approved {
+            self.pending_tool_approval = None;
+        }
         let engines = Engines::global(cx).clone();
         let (sender, receiver) = async_channel::bounded::<mh_tools::InstallProgress>(64);
         cx.spawn(async move |shell, cx| {
@@ -654,7 +662,12 @@ impl AppShell {
         .detach();
         TokioBridge::spawn_for_entity(
             cx,
-            async move { engines.tools.ensure_tool(kind, Some(sender)).await },
+            async move {
+                engines
+                    .tools
+                    .ensure_tool(kind, Some(sender), approved)
+                    .await
+            },
             move |shell, result, cx| {
                 shell.state.tool_installs.remove(&kind);
                 let strings = *Strings::global(cx);
@@ -663,6 +676,13 @@ impl AppShell {
                         kind: ToastKind::Success,
                         message: strings.tool_up_to_date.to_string(),
                     },
+                    Ok(mh_tools::EnsureOutcome::NeedsApproval(_)) => {
+                        shell.pending_tool_approval = Some(kind);
+                        Toast {
+                            kind: ToastKind::Success,
+                            message: strings.tool_approval_needed.to_string(),
+                        }
+                    }
                     Ok(_) => Toast {
                         kind: ToastKind::Success,
                         message: strings.tool_installed.to_string(),
