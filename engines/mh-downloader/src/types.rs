@@ -30,6 +30,13 @@ pub enum DownloadError {
     NotFound(String),
     #[error("file error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("not enough disk space: {available_bytes} bytes free, {required_bytes} needed")]
+    InsufficientDiskSpace {
+        available_bytes: u64,
+        required_bytes: u64,
+    },
+    #[error("download stalled: no activity for 90 seconds")]
+    Stalled,
 }
 
 /// Engine configuration. Tool paths are supplied by the caller
