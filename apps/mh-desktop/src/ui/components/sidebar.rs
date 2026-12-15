@@ -5,6 +5,7 @@
 use gpui::{Context, FontWeight, div, prelude::*, px};
 
 use crate::state::Route;
+use crate::strings::Strings;
 use crate::theme::{RADIUS_MD, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_SM, TEXT_XS, Theme};
 use crate::ui::icons::{Icon, icon};
 use crate::ui::shell::AppShell;
@@ -23,29 +24,30 @@ pub fn render_sidebar(
     theme: Theme,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
+    let strings = *Strings::global(cx);
     let items = [
         Item {
             id: "nav-home",
             icon: Icon::Home,
-            label: "Home",
+            label: strings.nav_home,
             route: Route::Home,
         },
         Item {
             id: "nav-downloads",
             icon: Icon::Download,
-            label: "Downloads",
+            label: strings.nav_downloads,
             route: Route::Downloads,
         },
         Item {
             id: "nav-library",
             icon: Icon::Library,
-            label: "Library",
+            label: strings.nav_library,
             route: Route::Library,
         },
         Item {
             id: "nav-settings",
             icon: Icon::Settings,
-            label: "Settings",
+            label: strings.nav_settings,
             route: Route::Settings,
         },
     ];
@@ -55,7 +57,7 @@ pub fn render_sidebar(
         .gap(px(SP_SM))
         .w(px(if collapsed { 68. } else { 216. }))
         .p(px(SP_MD))
-        .bg(theme.surface_bg)
+        .bg(theme.surface)
         .border_r_1()
         .border_color(theme.border);
     if !collapsed {
@@ -67,14 +69,14 @@ pub fn render_sidebar(
                 .text_size(px(TEXT_XS))
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme.text_muted)
-                .child("MENU"),
+                .child(strings.menu),
         );
     }
     for item in items {
         let active = &item.route == current;
         let route = item.route.clone();
         let icon_color = if active {
-            theme.accent
+            theme.primary
         } else {
             theme.text_secondary
         };
@@ -89,12 +91,12 @@ pub fn render_sidebar(
             .cursor_pointer()
             .text_size(px(TEXT_BASE))
             .when(active, |el| {
-                el.bg(theme.accent.alpha(0.14))
+                el.bg(theme.primary.alpha(0.14))
                     .text_color(theme.text_primary)
                     .font_weight(FontWeight::SEMIBOLD)
             })
             .when(!active, |el| el.text_color(theme.text_secondary))
-            .hover(|el| el.bg(theme.card_hover_bg))
+            .hover(|el| el.bg(theme.card_hover))
             .active(|el| el.opacity(0.85))
             .on_click(cx.listener(move |shell, _event, _window, cx| {
                 shell.navigate(route.clone(), cx);
@@ -108,8 +110,8 @@ pub fn render_sidebar(
                         .px(px(SP_SM))
                         .py(px(2.))
                         .rounded(px(999.))
-                        .bg(theme.accent)
-                        .text_color(theme.accent_text)
+                        .bg(theme.primary)
+                        .text_color(theme.on_primary)
                         .text_size(px(TEXT_SM))
                         .font_weight(FontWeight::BOLD)
                         .child(active_downloads.to_string()),
@@ -123,7 +125,7 @@ pub fn render_sidebar(
             div()
                 .p(px(SP_MD))
                 .rounded(px(RADIUS_MD))
-                .bg(theme.card_bg)
+                .bg(theme.card)
                 .border_1()
                 .border_color(theme.border)
                 .flex()
@@ -134,7 +136,7 @@ pub fn render_sidebar(
                         .text_size(px(TEXT_BASE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
-                        .child("Paste any link"),
+                        .child(strings.paste_any_link),
                 )
                 .child(
                     div()

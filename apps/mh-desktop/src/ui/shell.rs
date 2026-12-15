@@ -12,6 +12,7 @@ use mh_storage::types::StoredDownload;
 use crate::bridge::TokioBridge;
 use crate::engines::Engines;
 use crate::state::{Route, Toast, ToastKind, UiState};
+use crate::strings::Strings;
 use crate::theme::{RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, TEXT_XL, Theme};
 use crate::thumb_cache::ThumbCacheEntity;
 use crate::ui::components::sidebar::render_sidebar;
@@ -38,7 +39,7 @@ impl Focusable for AppShell {
 
 impl AppShell {
     pub fn new(state: UiState, cx: &mut Context<Self>) -> Self {
-        let omnibar = cx.new(|cx| TextInput::new("Search YouTube or paste any link...", "", cx));
+        let omnibar = cx.new(|cx| TextInput::new(Strings::global(cx).omnibar_placeholder, "", cx));
         cx.subscribe(&omnibar, |shell, _input, event, cx| {
             if let TextInputEvent::Submit(raw) = event {
                 shell.route_omnibar(raw.clone(), cx);
@@ -73,7 +74,7 @@ impl AppShell {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.state.toast = Some(Toast {
             kind: ToastKind::Info,
-            message: "Refresh arrives with the Home feed.".to_string(),
+            message: Strings::global(cx).refresh_toast.to_string(),
         });
         cx.notify();
     }
@@ -128,15 +129,8 @@ impl AppShell {
     }
 
     fn render_stage(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let categories = [
-            "Trending",
-            "Music",
-            "Gaming",
-            "Tech",
-            "News",
-            "Sports",
-            "Education",
-        ];
+        let strings = *Strings::global(cx);
+        let categories = strings.categories;
         let mut chips = div().flex().flex_wrap().gap(px(SP_SM));
         for (index, label) in categories.iter().enumerate() {
             chips = chips.child(
@@ -147,11 +141,11 @@ impl AppShell {
                     .text_size(px(TEXT_BASE))
                     .when(index == 0, |el| {
                         el.bg(crate::ui::components::topbar::brand_gradient(theme))
-                            .text_color(theme.accent_text)
+                            .text_color(theme.on_primary)
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                     })
                     .when(index != 0, |el| {
-                        el.bg(theme.card_bg)
+                        el.bg(theme.card)
                             .border_1()
                             .border_color(theme.border)
                             .text_color(theme.text_secondary)
@@ -172,7 +166,7 @@ impl AppShell {
                             .w_full()
                             .h(px(169.))
                             .rounded(px(crate::theme::RADIUS_MD))
-                            .bg(theme.thumb_bg)
+                            .bg(theme.thumb)
                             .border_1()
                             .border_color(theme.border)
                             .flex()
@@ -189,15 +183,9 @@ impl AppShell {
                             .h(px(14.))
                             .w(px(260.))
                             .rounded(px(7.))
-                            .bg(theme.card_hover_bg),
+                            .bg(theme.card_hover),
                     )
-                    .child(
-                        div()
-                            .h(px(12.))
-                            .w(px(160.))
-                            .rounded(px(6.))
-                            .bg(theme.card_bg),
-                    ),
+                    .child(div().h(px(12.)).w(px(160.)).rounded(px(6.)).bg(theme.card)),
             );
         }
         let _ = cx;
@@ -214,36 +202,30 @@ impl AppShell {
                         div()
                             .text_size(px(TEXT_XL))
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child(self.stage_label()),
+                            .child(self.stage_label(&strings)),
                     )
                     .child(
                         div()
                             .text_size(px(TEXT_LG))
                             .text_color(theme.text_muted)
-                            .child(
-                                "Real content lands here in Phases 9-11, on this design language.",
-                            ),
+                            .child(strings.stage_coming),
                     ),
             )
             .child(chips)
             .child(cards)
     }
 
-    fn stage_label(&self) -> String {
+    fn stage_label(&self, strings: &Strings) -> String {
         match &self.state.route {
-            Route::Home => "Home feed arrives in Phase 9.".to_string(),
-            Route::Search { query } => format!("Search results for “{query}” arrive in Phase 9."),
-            Route::Watch { video_id } => format!("Watch {video_id} arrives in Phase 10."),
-            Route::ExternalUrl { url } => format!("Download options for {url} arrive in Phase 10."),
-            Route::Channel { channel_ref } => {
-                format!("Channel {channel_ref} arrives in Phase 10.")
-            }
-            Route::Playlist { playlist_id } => {
-                format!("Playlist {playlist_id} arrives in Phase 10.")
-            }
-            Route::Downloads => "Downloads arrive in Phase 11.".to_string(),
-            Route::Library => "Library arrives in Phase 11.".to_string(),
-            Route::Settings => "Settings arrive in Phase 11.".to_string(),
+            Route::Home => strings.stage_home(),
+            Route::Search { query } => strings.stage_search(query),
+            Route::Watch { video_id } => strings.stage_watch(video_id),
+            Route::ExternalUrl { url } => strings.stage_external(url),
+            Route::Channel { channel_ref } => strings.stage_channel(channel_ref),
+            Route::Playlist { playlist_id } => strings.stage_playlist(playlist_id),
+            Route::Downloads => strings.stage_downloads(),
+            Route::Library => strings.stage_library(),
+            Route::Settings => strings.stage_settings(),
         }
     }
 }
@@ -290,7 +272,7 @@ impl Render for AppShell {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.canvas_bg)
+            .bg(theme.background)
             .text_color(theme.text_primary)
             .child(render_topbar(self.omnibar.clone(), theme, cx));
         if !self.state.toolchain.all_ready() {
@@ -301,26 +283,24 @@ impl Render for AppShell {
                     .justify_between()
                     .px(px(SP_LG))
                     .py(px(SP_SM))
-                    .bg(theme.badge_bg)
+                    .bg(theme.badge)
                     .text_size(px(TEXT_BASE))
                     .text_color(theme.text_primary)
-                    .child(
-                        "MediaHub needs yt-dlp and FFmpeg to download. Set them up in one click.",
-                    )
+                    .child(Strings::global(cx).setup_banner)
                     .child(
                         div()
                             .id("setup-banner-button")
                             .px(px(SP_MD))
                             .py(px(SP_SM))
                             .rounded(px(RADIUS_SM))
-                            .bg(theme.accent)
-                            .text_color(theme.accent_text)
+                            .bg(theme.primary)
+                            .text_color(theme.on_primary)
                             .cursor_pointer()
-                            .hover(|el| el.bg(theme.accent_hover))
+                            .hover(|el| el.bg(theme.primary_hover))
                             .on_click(cx.listener(|shell, _event, _window, cx| {
                                 shell.navigate(Route::Settings, cx);
                             }))
-                            .child("Set up now"),
+                            .child(Strings::global(cx).setup_now),
                     ),
             );
         }
@@ -346,9 +326,9 @@ impl Render for AppShell {
         );
         if let Some(toast) = self.state.toast.clone() {
             let color = match toast.kind {
-                ToastKind::Info => theme.accent,
-                ToastKind::Success => theme.status_active,
-                ToastKind::Error => theme.status_error,
+                ToastKind::Info => theme.primary,
+                ToastKind::Success => theme.success,
+                ToastKind::Error => theme.error,
             };
             root = root.child(
                 div()
@@ -357,7 +337,7 @@ impl Render for AppShell {
                     .justify_between()
                     .px(px(SP_LG))
                     .py(px(SP_SM))
-                    .bg(theme.surface_bg)
+                    .bg(theme.surface)
                     .border_t_1()
                     .border_color(color)
                     .text_size(px(TEXT_BASE))

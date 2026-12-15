@@ -10,6 +10,7 @@
 mod bridge;
 mod engines;
 mod state;
+mod strings;
 mod theme;
 mod thumb_cache;
 mod ui;
@@ -18,6 +19,7 @@ use bridge::TokioBridge;
 use engines::Engines;
 use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, prelude::*, px, size};
 use state::UiState;
+use strings::{Language, Strings};
 use theme::{Theme, ThemeMode};
 use ui::shell::{AppShell, FocusOmniBar, OpenDownloads, ToggleSidebar};
 
@@ -41,9 +43,11 @@ fn main() {
         } else {
             Theme::from_mode(ThemeMode::Light)
         };
+        let strings = Strings::for_language(Language::from_code(&bundle.settings.language_code));
         let state = UiState::from_startup(bundle);
         cx.set_global(engines);
         cx.set_global(theme);
+        cx.set_global(strings);
         cx.bind_keys([
             KeyBinding::new("ctrl-l", FocusOmniBar, None),
             KeyBinding::new("ctrl-b", ToggleSidebar, None),
