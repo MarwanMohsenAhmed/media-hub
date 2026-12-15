@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use mh_downloader::types::{DownloadJob, JobStatus, ProbedMedia, QualityPreset};
 use mh_storage::types::{StoredDownload, StoredHistoryItem, StoredSettings, StoredSubscription};
 use mh_tools::{InstallProgress, ToolKind, ToolchainSnapshot};
-use mh_youtube::{ChannelInfo, Paged, PlaylistInfo, SearchItem, VideoCard, VideoInfo};
+use mh_youtube::{
+    ChannelInfo, FeedCategory, PageCursor, Paged, PlaylistInfo, SearchFilter, SearchItem,
+    VideoCard, VideoInfo,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
@@ -76,7 +79,15 @@ pub struct UiState {
     pub sidebar_collapsed: bool,
     pub toast: Option<Toast>,
     pub feed: LoadState<Paged<VideoCard>>,
+    pub feed_category: FeedCategory,
+    pub feed_cursor: Option<PageCursor>,
+    pub feed_loading_more: bool,
     pub search: LoadState<Paged<SearchItem>>,
+    pub search_query: String,
+    pub search_filter: SearchFilter,
+    pub search_cursor: Option<PageCursor>,
+    pub channel_cursor: Option<PageCursor>,
+    pub playlist_cursor: Option<PageCursor>,
     pub watch: LoadState<VideoInfo>,
     pub probe: LoadState<ProbedMedia>,
     pub channel: LoadState<ChannelInfo>,
@@ -103,7 +114,15 @@ impl UiState {
             sidebar_collapsed: false,
             toast: None,
             feed: LoadState::Idle,
+            feed_category: FeedCategory::Trending,
+            feed_cursor: None,
+            feed_loading_more: false,
             search: LoadState::Idle,
+            search_query: String::new(),
+            search_filter: SearchFilter::All,
+            search_cursor: None,
+            channel_cursor: None,
+            playlist_cursor: None,
             watch: LoadState::Idle,
             probe: LoadState::Idle,
             channel: LoadState::Idle,

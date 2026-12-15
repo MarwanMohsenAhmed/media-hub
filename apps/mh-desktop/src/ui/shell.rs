@@ -4,14 +4,16 @@
 //! Phases 9-11 fill each one in.
 
 use gpui::{Context, Entity, FocusHandle, Focusable, Window, actions, div, prelude::*, px};
-use mh_downloader::types::DownloadJob;
+use mh_downloader::types::{DownloadJob, DownloadRequest, QualityPreset};
 use mh_router::RouteIntent;
 use mh_storage::now_epoch;
 use mh_storage::types::StoredDownload;
+use mh_storage::types::StoredSubscription;
+use mh_youtube::{FeedCategory, SearchFilter, VideoCard};
 
 use crate::bridge::TokioBridge;
 use crate::engines::Engines;
-use crate::state::{Route, Toast, ToastKind, UiState};
+use crate::state::{LoadState, Route, Toast, ToastKind, UiState};
 use crate::strings::Strings;
 use crate::theme::{RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, TEXT_XL, Theme};
 use crate::thumb_cache::ThumbCacheEntity;
@@ -25,9 +27,8 @@ pub struct AppShell {
     pub state: UiState,
     pub focus_handle: FocusHandle,
     pub omnibar: Entity<TextInput>,
-    #[allow(dead_code)] // Consumed by feed/search cards in Phase 9.
+    #[allow(dead_code)] // Read by video cards from Task 9.2.
     pub thumbs: ThumbCacheEntity,
-    #[allow(dead_code)] // Superseded-fetch cancellation for Phases 9-11.
     active_fetch: Option<tokio::task::AbortHandle>,
 }
 
@@ -58,6 +59,7 @@ impl AppShell {
             active_fetch: None,
         };
         shell.start_download_event_listener(cx);
+        shell.load_feed(FeedCategory::Trending, false, cx);
         shell
     }
 
@@ -72,11 +74,22 @@ impl AppShell {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.state.toast = Some(Toast {
-            kind: ToastKind::Info,
-            message: Strings::global(cx).refresh_toast.to_string(),
-        });
-        cx.notify();
+        match self.state.route.clone() {
+            Route::Home => self.load_feed(self.state.feed_category, true, cx),
+            Route::Search { query } => {
+                let filter = self.state.search_filter;
+                self.run_search(query, filter, cx);
+            }
+            Route::Channel { channel_ref } => self.open_channel(channel_ref, cx),
+            Route::Playlist { playlist_id } => self.open_playlist(playlist_id, cx),
+            _ => {
+                self.state.toast = Some(Toast {
+                    kind: ToastKind::Info,
+                    message: Strings::global(cx).refresh_toast.to_string(),
+                });
+                cx.notify();
+            }
+        }
     }
 
     pub fn submit_omnibar(&mut self, cx: &mut Context<Self>) {
@@ -85,15 +98,274 @@ impl AppShell {
     }
 
     fn route_omnibar(&mut self, raw: String, cx: &mut Context<Self>) {
-        let route = match mh_router::classify(&raw) {
-            RouteIntent::YouTubeVideo { video_id, .. } => Route::Watch { video_id },
-            RouteIntent::YouTubePlaylist { playlist_id, .. } => Route::Playlist { playlist_id },
-            RouteIntent::YouTubeChannel { channel_ref, .. } => Route::Channel { channel_ref },
-            RouteIntent::ExternalMediaUrl { url, .. } => Route::ExternalUrl { url },
-            RouteIntent::SearchQuery(query) => Route::Search { query },
-            RouteIntent::Empty => return,
+        match mh_router::classify(&raw) {
+            RouteIntent::YouTubeVideo { video_id, .. } => self.open_watch(video_id, cx),
+            RouteIntent::YouTubePlaylist { playlist_id, .. } => self.open_playlist(playlist_id, cx),
+            RouteIntent::YouTubeChannel { channel_ref, .. } => self.open_channel(channel_ref, cx),
+            RouteIntent::ExternalMediaUrl { url, .. } => {
+                self.navigate(Route::ExternalUrl { url }, cx)
+            }
+            RouteIntent::SearchQuery(query) => self.run_search(query, SearchFilter::All, cx),
+            RouteIntent::Empty => {}
+        }
+    }
+
+    fn cancel_active_fetch(&mut self) {
+        if let Some(handle) = self.active_fetch.take() {
+            handle.abort();
+        }
+    }
+
+    fn toast_error(&mut self, cx: &mut Context<Self>) {
+        self.state.toast = Some(Toast {
+            kind: ToastKind::Error,
+            message: Strings::global(cx).load_failed.to_string(),
+        });
+    }
+
+    pub fn load_feed(
+        &mut self,
+        category: FeedCategory,
+        force_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_active_fetch();
+        self.state.route = Route::Home;
+        self.state.feed_category = category;
+        self.state.feed = LoadState::Loading;
+        self.state.feed_cursor = None;
+        self.state.feed_loading_more = false;
+        let youtube = Engines::global(cx).youtube.clone();
+        self.active_fetch = Some(TokioBridge::spawn_abortable(
+            cx,
+            async move { youtube.fetch_feed(category, force_refresh).await },
+            |shell, result, cx| {
+                shell.active_fetch = None;
+                match result {
+                    Ok(page) => {
+                        shell.state.feed_cursor = page.next_cursor.clone();
+                        shell.state.feed = LoadState::Ready(page);
+                    }
+                    Err(error) => {
+                        shell.state.feed = LoadState::Error(error.to_string());
+                        shell.toast_error(cx);
+                    }
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    #[allow(dead_code)] // Wired to views in Tasks 9.2+.
+    pub fn load_more_feed(&mut self, cx: &mut Context<Self>) {
+        if self.state.feed_loading_more {
+            return;
+        }
+        let Some(cursor) = self.state.feed_cursor.clone() else {
+            return;
         };
-        self.navigate(route, cx);
+        self.state.feed_loading_more = true;
+        let youtube = Engines::global(cx).youtube.clone();
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move { youtube.fetch_more_videos(&cursor).await },
+            |shell, result, cx| {
+                shell.state.feed_loading_more = false;
+                match result {
+                    Ok(page) => {
+                        shell.state.feed_cursor = page.next_cursor.clone();
+                        if let LoadState::Ready(current) = &mut shell.state.feed {
+                            for video in page.items {
+                                if !current.items.iter().any(|item| item.id == video.id) {
+                                    current.items.push(video);
+                                }
+                            }
+                            current.next_cursor = page.next_cursor;
+                        }
+                    }
+                    Err(_) => shell.toast_error(cx),
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    pub fn run_search(&mut self, query: String, filter: SearchFilter, cx: &mut Context<Self>) {
+        self.cancel_active_fetch();
+        self.state.route = Route::Search {
+            query: query.clone(),
+        };
+        self.state.search_query = query.clone();
+        self.state.search_filter = filter;
+        self.state.search = LoadState::Loading;
+        self.state.search_cursor = None;
+        let engines = Engines::global(cx).clone();
+        let recorded = query.clone();
+        TokioBridge::spawn_detached(cx, async move {
+            let _ = engines.storage.record_search(&recorded).await;
+        });
+        let youtube = Engines::global(cx).youtube.clone();
+        self.active_fetch = Some(TokioBridge::spawn_abortable(
+            cx,
+            async move { youtube.search(&query, filter).await },
+            |shell, result, cx| {
+                shell.active_fetch = None;
+                match result {
+                    Ok(page) => {
+                        shell.state.search_cursor = page.next_cursor.clone();
+                        shell.state.search = LoadState::Ready(page);
+                    }
+                    Err(error) => {
+                        shell.state.search = LoadState::Error(error.to_string());
+                        shell.toast_error(cx);
+                    }
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    pub fn open_channel(&mut self, channel_ref: String, cx: &mut Context<Self>) {
+        self.cancel_active_fetch();
+        self.state.route = Route::Channel {
+            channel_ref: channel_ref.clone(),
+        };
+        self.state.channel = LoadState::Loading;
+        self.state.channel_cursor = None;
+        let youtube = Engines::global(cx).youtube.clone();
+        self.active_fetch = Some(TokioBridge::spawn_abortable(
+            cx,
+            async move { youtube.get_channel(&channel_ref).await },
+            |shell, result, cx| {
+                shell.active_fetch = None;
+                match result {
+                    Ok((info, cursor)) => {
+                        shell.state.channel_cursor = cursor;
+                        shell.state.channel = LoadState::Ready(info);
+                    }
+                    Err(error) => {
+                        shell.state.channel = LoadState::Error(error.to_string());
+                        shell.toast_error(cx);
+                    }
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    pub fn open_playlist(&mut self, playlist_id: String, cx: &mut Context<Self>) {
+        self.cancel_active_fetch();
+        self.state.route = Route::Playlist {
+            playlist_id: playlist_id.clone(),
+        };
+        self.state.playlist = LoadState::Loading;
+        self.state.playlist_cursor = None;
+        let youtube = Engines::global(cx).youtube.clone();
+        self.active_fetch = Some(TokioBridge::spawn_abortable(
+            cx,
+            async move { youtube.get_playlist(&playlist_id).await },
+            |shell, result, cx| {
+                shell.active_fetch = None;
+                match result {
+                    Ok((info, cursor)) => {
+                        shell.state.playlist_cursor = cursor;
+                        shell.state.playlist = LoadState::Ready(info);
+                    }
+                    Err(error) => {
+                        shell.state.playlist = LoadState::Error(error.to_string());
+                        shell.toast_error(cx);
+                    }
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    pub fn open_watch(&mut self, video_id: String, cx: &mut Context<Self>) {
+        // Full watch metadata fetch is wired in Phase 10.
+        self.navigate(Route::Watch { video_id }, cx);
+    }
+
+    #[allow(dead_code)] // Wired to views in Tasks 9.2+.
+    pub fn start_quick_download(
+        &mut self,
+        card: &VideoCard,
+        preset: QualityPreset,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_download(
+            DownloadRequest {
+                url: card.watch_url.clone(),
+                title: card.title.clone(),
+                channel_name: card.channel_name.clone(),
+                thumbnail_url: card.thumbnail_url.clone(),
+                preset,
+                output_dir: None,
+            },
+            cx,
+        );
+    }
+
+    #[allow(dead_code)] // Wired to views in Tasks 9.2+.
+    pub fn enqueue_download(&mut self, req: DownloadRequest, cx: &mut Context<Self>) {
+        let downloader = Engines::global(cx).downloader.clone();
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move { downloader.enqueue(req).await },
+            |shell, result, cx| {
+                let strings = *Strings::global(cx);
+                shell.state.toast = Some(match result {
+                    Ok(job) => {
+                        shell.state.upsert_job(job);
+                        Toast {
+                            kind: ToastKind::Success,
+                            message: strings.download_added.to_string(),
+                        }
+                    }
+                    Err(_) => Toast {
+                        kind: ToastKind::Error,
+                        message: strings.download_failed.to_string(),
+                    },
+                });
+                cx.notify();
+            },
+        );
+    }
+
+    #[allow(dead_code)] // Wired to views in Tasks 9.2+.
+    pub fn toggle_subscription(
+        &mut self,
+        channel_id: String,
+        name: String,
+        avatar_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let storage = Engines::global(cx).storage.clone();
+        if self.state.is_subscribed(&channel_id) {
+            self.state
+                .subscriptions
+                .retain(|sub| sub.channel_id != channel_id);
+            TokioBridge::spawn_detached(cx, async move {
+                let _ = storage.remove_subscription(&channel_id).await;
+            });
+        } else {
+            let subscription = StoredSubscription {
+                channel_id,
+                name,
+                avatar_url,
+                subscribed_at: now_epoch(),
+            };
+            self.state.subscriptions.push(subscription.clone());
+            TokioBridge::spawn_detached(cx, async move {
+                let _ = storage.upsert_subscription(&subscription).await;
+            });
+        }
+        cx.notify();
     }
 
     /// Background listener: engine download events persist to

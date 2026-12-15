@@ -42,6 +42,10 @@ pub struct Strings {
     pub refresh_toast: &'static str,
     pub stage_coming: &'static str,
     pub categories: [&'static str; 7],
+    pub download: &'static str,
+    pub download_added: &'static str,
+    pub download_failed: &'static str,
+    pub load_failed: &'static str,
 }
 
 impl Global for Strings {}
@@ -71,6 +75,10 @@ impl Strings {
             setup_now: "Set up now",
             refresh_toast: "Refresh arrives with the Home feed.",
             stage_coming: "Real content lands here in Phases 9-11, on this design language.",
+            download: "Download",
+            download_added: "Added to downloads.",
+            download_failed: "Could not start the download.",
+            load_failed: "Could not load. Check your connection and refresh.",
             categories: [
                 "Trending",
                 "Music",
