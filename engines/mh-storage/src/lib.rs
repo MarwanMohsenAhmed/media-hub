@@ -49,7 +49,24 @@ impl StorageEngine {
 
     /// Open (creating if needed) the database at `path`, creating
     /// parent directories and running migrations.
+    ///
+    /// If an existing database was written by an incompatible
+    /// older build (migration checksum/version conflict), it is
+    /// renamed aside as a timestamped backup — never deleted —
+    /// and a fresh database is opened, so an upgrade can never
+    /// strand the user on a startup error.
     pub async fn open(path: &Path) -> Result<Self, StorageError> {
+        match Self::open_once(path).await {
+            Ok(engine) => Ok(engine),
+            Err(StorageError::Migrate(error)) if is_schema_conflict(&error) => {
+                backup_database_files(path)?;
+                Self::open_once(path).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn open_once(path: &Path) -> Result<Self, StorageError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -66,7 +83,10 @@ impl StorageEngine {
             .max_connections(5)
             .connect_with(options)
             .await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+            pool.close().await;
+            return Err(error.into());
+        }
         Ok(Self { pool })
     }
 
@@ -283,6 +303,30 @@ impl StorageEngine {
         .await?;
         Ok(searches)
     }
+}
+
+fn is_schema_conflict(error: &sqlx::migrate::MigrateError) -> bool {
+    use sqlx::migrate::MigrateError;
+    matches!(
+        error,
+        MigrateError::VersionMismatch(_)
+            | MigrateError::VersionMissing(_)
+            | MigrateError::VersionNotPresent(_)
+    )
+}
+
+/// Rename the database and its WAL/SHM sidecars to
+/// `<name>.bak-<epoch>` siblings, preserving the old data.
+fn backup_database_files(path: &Path) -> Result<(), StorageError> {
+    let stamp = now_epoch();
+    for suffix in ["", "-wal", "-shm"] {
+        let source = PathBuf::from(format!("{}{suffix}", path.display()));
+        if source.exists() {
+            let target = PathBuf::from(format!("{}.bak-{stamp}{suffix}", path.display()));
+            std::fs::rename(&source, &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// Default directory for MediaHub data on this platform.
@@ -538,6 +582,44 @@ mod tests {
             ["persisted".to_string()]
         );
         drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn schema_conflict_backs_up_old_db_and_opens_fresh() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mh-storage-conflict-{}-{nanos}",
+            std::process::id()
+        ));
+        let path = dir.join("mediahub_v3.db");
+
+        let engine = StorageEngine::open(&path).await.unwrap();
+        engine.record_search("old build").await.unwrap();
+        // Simulate a database written by an incompatible older
+        // build: the recorded migration checksum no longer
+        // matches the shipped migration.
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = zeroblob(48)")
+            .execute(&engine.pool)
+            .await
+            .unwrap();
+        engine.pool.close().await;
+        drop(engine);
+
+        let recovered = StorageEngine::open(&path).await.unwrap();
+        assert!(recovered.recent_searches(10).await.unwrap().is_empty());
+        recovered.record_search("new build").await.unwrap();
+        drop(recovered);
+
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".bak-"))
+            .collect();
+        assert!(!backups.is_empty(), "old database must be preserved");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
