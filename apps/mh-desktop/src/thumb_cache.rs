@@ -73,6 +73,10 @@ impl ThumbCache {
         ThumbState::Loading
     }
 
+    pub fn reset(&mut self) {
+        self.states.clear();
+    }
+
     fn schedule_batched_notify(&mut self, cx: &mut Context<Self>) {
         if self.notify_scheduled {
             return;

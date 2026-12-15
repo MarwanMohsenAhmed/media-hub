@@ -10,16 +10,23 @@ use gpui::{App, Global};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     En,
-    // Ar joins when the Arabic catalog is translated; until then
-    // Arabic settings fall back to English strings with RTL
-    // editing already supported by the text input.
+    Ar,
 }
 
 impl Language {
-    pub fn from_code(_code: &str) -> Self {
-        // Only English catalog exists today; Arabic joins as a
-        // second catalog without touching any screen.
-        Self::En
+    pub fn from_code(code: &str) -> Self {
+        if code.eq_ignore_ascii_case("ar") {
+            Self::Ar
+        } else {
+            Self::En
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Ar => "ar",
+        }
     }
 }
 
@@ -95,6 +102,38 @@ pub struct Strings {
     pub unsubscribe: &'static str,
     pub history_cleared: &'static str,
     pub unsubscribed: &'static str,
+    pub settings_title: &'static str,
+    pub section_engines: &'static str,
+    pub section_downloads: &'static str,
+    pub section_appearance: &'static str,
+    pub section_maintenance: &'static str,
+    pub tool_ready: &'static str,
+    pub tool_missing: &'static str,
+    pub install: &'static str,
+    pub update: &'static str,
+    pub install_missing: &'static str,
+    pub recheck: &'static str,
+    pub source_managed: &'static str,
+    pub source_system: &'static str,
+    pub default_quality: &'static str,
+    pub simultaneous: &'static str,
+    pub download_folder: &'static str,
+    pub apply: &'static str,
+    pub reset_default: &'static str,
+    pub theme_label: &'static str,
+    pub theme_dark: &'static str,
+    pub theme_light: &'static str,
+    pub language_label: &'static str,
+    pub thumb_cache: &'static str,
+    pub clear_cache: &'static str,
+    pub cache_cleared: &'static str,
+    pub search_history_label: &'static str,
+    pub clear_search_history: &'static str,
+    pub search_history_cleared: &'static str,
+    pub settings_saved: &'static str,
+    pub tool_installed: &'static str,
+    pub tool_install_failed: &'static str,
+    pub is_arabic: bool,
 }
 
 impl Global for Strings {}
@@ -103,6 +142,7 @@ impl Strings {
     pub fn for_language(language: Language) -> Self {
         match language {
             Language::En => Self::en(),
+            Language::Ar => Self::ar(),
         }
     }
 
@@ -177,6 +217,38 @@ impl Strings {
             unsubscribe: "Unsubscribe",
             history_cleared: "Watch history cleared.",
             unsubscribed: "Unsubscribed.",
+            settings_title: "Settings",
+            section_engines: "Download Engines",
+            section_downloads: "Downloads",
+            section_appearance: "Appearance & Language",
+            section_maintenance: "Storage & Maintenance",
+            tool_ready: "Ready",
+            tool_missing: "Missing",
+            install: "Install",
+            update: "Update",
+            install_missing: "Install Missing",
+            recheck: "Re-check",
+            source_managed: "Managed by MediaHub",
+            source_system: "Found on this computer",
+            default_quality: "Default 1-Click Quality",
+            simultaneous: "Simultaneous Downloads",
+            download_folder: "Download Folder",
+            apply: "Apply",
+            reset_default: "Reset to Default",
+            theme_label: "Theme",
+            theme_dark: "Dark",
+            theme_light: "Light",
+            language_label: "Language",
+            thumb_cache: "Thumbnail Cache",
+            clear_cache: "Clear Cache",
+            cache_cleared: "Thumbnail cache cleared.",
+            search_history_label: "Search History",
+            clear_search_history: "Clear Search History",
+            search_history_cleared: "Search history cleared.",
+            settings_saved: "Settings saved.",
+            tool_installed: "Tool installed and ready.",
+            tool_install_failed: "Could not install the tool. Check your connection.",
+            is_arabic: false,
             categories: [
                 "Trending",
                 "Music",
@@ -189,6 +261,229 @@ impl Strings {
         }
     }
 
+    pub fn ar() -> Self {
+        Self {
+            app_name: "MediaHub",
+            app_tagline: "شاهد · حمّل · احتفظ",
+            omnibar_placeholder: "ابحث في يوتيوب أو الصق أي رابط...",
+            omnibar_go: "بحث",
+            refresh: "تحديث",
+            menu: "القائمة",
+            nav_home: "الرئيسية",
+            nav_downloads: "التحميلات",
+            nav_library: "المكتبة",
+            nav_settings: "الإعدادات",
+            paste_any_link: "الصق أي رابط",
+            paste_any_link_hint: "يوتيوب وتيك توك وإنستجرام وأكثر من 1000 موقع. Ctrl+L للانتقال إلى الشريط.",
+            setup_banner: "يحتاج MediaHub إلى yt-dlp وFFmpeg للتحميل. ثبّتهما بضغطة واحدة.",
+            setup_now: "ثبّت الآن",
+            refresh_toast: "تم التحديث.",
+            stage_coming: "المحتوى الحقيقي يصل هنا قريبًا.",
+            download: "تحميل",
+            download_added: "أُضيف إلى التحميلات.",
+            download_failed: "تعذر بدء التحميل.",
+            load_failed: "تعذر التحميل. تحقق من الاتصال وحدّث.",
+            retry: "إعادة المحاولة",
+            load_more: "تحميل المزيد من الفيديوهات",
+            loading_more: "جارٍ تحميل المزيد...",
+            subscribe: "اشتراك",
+            subscribed: "مشترك",
+            download_all: "تحميل الكل",
+            no_results: "لا توجد نتائج. جرّب بحثًا آخر.",
+            loading_video: "جارٍ تحميل الفيديو...",
+            watch_in_browser: "المشاهدة في المتصفح",
+            inspect_formats: "فحص الصيغ الدقيقة (yt-dlp)",
+            probing_formats: "جارٍ فحص الصيغ الدقيقة...",
+            related_videos: "فيديوهات ذات صلة",
+            description: "الوصف",
+            show_more: "عرض المزيد",
+            show_less: "عرض أقل",
+            inspecting_url: "جارٍ فحص الرابط...",
+            try_direct_download: "محاولة التحميل المباشر على أي حال",
+            exact_formats: "الصيغ الدقيقة",
+            downloads_title: "التحميلات",
+            open_downloads_folder: "فتح مجلد التحميلات",
+            tab_all: "الكل",
+            tab_active: "النشط",
+            tab_completed: "المكتمل",
+            downloads_empty: "لا شيء هنا بعد. التحميلات التي تبدأها ستظهر في هذه القائمة.",
+            status_queued: "في الانتظار",
+            status_downloading: "جارٍ التحميل",
+            status_merging: "جارٍ الدمج",
+            status_paused: "متوقف مؤقتًا",
+            status_completed: "اكتمل",
+            status_cancelled: "أُلغي",
+            status_failed: "فشل",
+            merging_message: "جارٍ دمج الفيديو والصوت...",
+            pause: "إيقاف مؤقت",
+            resume: "استئناف",
+            retry_download: "إعادة المحاولة",
+            cancel: "إلغاء",
+            play: "تشغيل",
+            open_folder: "المجلد",
+            remove: "حذف",
+            library_title: "المكتبة",
+            tab_history: "سجل المشاهدة",
+            tab_subscriptions: "الاشتراكات",
+            clear_history: "مسح السجل",
+            history_empty: "لا يوجد سجل مشاهدة بعد. الفيديوهات التي تفتحها ستظهر هنا.",
+            subscriptions_empty: "لا توجد اشتراكات بعد. اشترك في قناة وستظهر هنا.",
+            unsubscribe: "إلغاء الاشتراك",
+            history_cleared: "تم مسح سجل المشاهدة.",
+            unsubscribed: "تم إلغاء الاشتراك.",
+            settings_title: "الإعدادات",
+            section_engines: "محركات التحميل",
+            section_downloads: "التحميلات",
+            section_appearance: "المظهر واللغة",
+            section_maintenance: "التخزين والصيانة",
+            tool_ready: "جاهز",
+            tool_missing: "غير مثبت",
+            install: "تثبيت",
+            update: "تحديث",
+            install_missing: "تثبيت الناقص",
+            recheck: "إعادة الفحص",
+            source_managed: "يديره MediaHub",
+            source_system: "موجود على الجهاز",
+            default_quality: "جودة التحميل الافتراضية",
+            simultaneous: "التحميلات المتزامنة",
+            download_folder: "مجلد التحميل",
+            apply: "تطبيق",
+            reset_default: "الافتراضي",
+            theme_label: "المظهر",
+            theme_dark: "داكن",
+            theme_light: "فاتح",
+            language_label: "اللغة",
+            thumb_cache: "ذاكرة الصور المصغرة",
+            clear_cache: "مسح الذاكرة",
+            cache_cleared: "تم مسح ذاكرة الصور المصغرة.",
+            search_history_label: "سجل البحث",
+            clear_search_history: "مسح سجل البحث",
+            search_history_cleared: "تم مسح سجل البحث.",
+            settings_saved: "تم حفظ الإعدادات.",
+            tool_installed: "تم تثبيت الأداة وهي جاهزة.",
+            tool_install_failed: "تعذر تثبيت الأداة. تحقق من الاتصال.",
+            search_filters: ["الكل", "فيديوهات", "قنوات", "قوائم تشغيل"],
+            categories: [
+                "الرائج",
+                "موسيقى",
+                "ألعاب",
+                "تقنية",
+                "أخبار",
+                "رياضة",
+                "تعليم",
+            ],
+            is_arabic: true,
+        }
+    }
+
+    /// Every catalog value, for completeness tests.
+    pub fn all_values(&self) -> Vec<&'static str> {
+        let mut values = vec![
+            self.app_name,
+            self.app_tagline,
+            self.omnibar_placeholder,
+            self.omnibar_go,
+            self.refresh,
+            self.menu,
+            self.nav_home,
+            self.nav_downloads,
+            self.nav_library,
+            self.nav_settings,
+            self.paste_any_link,
+            self.paste_any_link_hint,
+            self.setup_banner,
+            self.setup_now,
+            self.refresh_toast,
+            self.stage_coming,
+            self.download,
+            self.download_added,
+            self.download_failed,
+            self.load_failed,
+            self.retry,
+            self.load_more,
+            self.loading_more,
+            self.subscribe,
+            self.subscribed,
+            self.download_all,
+            self.no_results,
+            self.loading_video,
+            self.watch_in_browser,
+            self.inspect_formats,
+            self.probing_formats,
+            self.related_videos,
+            self.description,
+            self.show_more,
+            self.show_less,
+            self.inspecting_url,
+            self.try_direct_download,
+            self.exact_formats,
+            self.downloads_title,
+            self.open_downloads_folder,
+            self.tab_all,
+            self.tab_active,
+            self.tab_completed,
+            self.downloads_empty,
+            self.status_queued,
+            self.status_downloading,
+            self.status_merging,
+            self.status_paused,
+            self.status_completed,
+            self.status_cancelled,
+            self.status_failed,
+            self.merging_message,
+            self.pause,
+            self.resume,
+            self.retry_download,
+            self.cancel,
+            self.play,
+            self.open_folder,
+            self.remove,
+            self.library_title,
+            self.tab_history,
+            self.tab_subscriptions,
+            self.clear_history,
+            self.history_empty,
+            self.subscriptions_empty,
+            self.unsubscribe,
+            self.history_cleared,
+            self.unsubscribed,
+            self.settings_title,
+            self.section_engines,
+            self.section_downloads,
+            self.section_appearance,
+            self.section_maintenance,
+            self.tool_ready,
+            self.tool_missing,
+            self.install,
+            self.update,
+            self.install_missing,
+            self.recheck,
+            self.source_managed,
+            self.source_system,
+            self.default_quality,
+            self.simultaneous,
+            self.download_folder,
+            self.apply,
+            self.reset_default,
+            self.theme_label,
+            self.theme_dark,
+            self.theme_light,
+            self.language_label,
+            self.thumb_cache,
+            self.clear_cache,
+            self.cache_cleared,
+            self.search_history_label,
+            self.clear_search_history,
+            self.search_history_cleared,
+            self.settings_saved,
+            self.tool_installed,
+            self.tool_install_failed,
+        ];
+        values.extend(self.categories);
+        values.extend(self.search_filters);
+        values
+    }
+
     pub fn global(cx: &App) -> &Self {
         cx.global::<Self>()
     }
@@ -196,7 +491,11 @@ impl Strings {
     // Templates with values stay in the catalog too, so word
     // order can change per language.
     pub fn results_for(&self, query: &str) -> String {
-        format!("Results for \u{201c}{query}\u{201d}")
+        if self.is_arabic {
+            format!("نتائج البحث عن \u{201c}{query}\u{201d}")
+        } else {
+            format!("Results for \u{201c}{query}\u{201d}")
+        }
     }
     pub fn tab_count(&self, label: &str, count: usize) -> String {
         format!("{label} ({count})")
@@ -212,16 +511,32 @@ impl Strings {
         format!("{pct:.1}% \u{b7} {speed} \u{b7} {downloaded} / {total} \u{b7} ETA {eta_secs}s")
     }
     pub fn download_preset(&self, label: &str) -> String {
-        format!("Download {label}")
+        if self.is_arabic {
+            format!("تحميل {label}")
+        } else {
+            format!("Download {label}")
+        }
     }
     pub fn subscribers(&self, count: &str) -> String {
-        format!("{count} subscribers")
+        if self.is_arabic {
+            format!("{count} مشترك")
+        } else {
+            format!("{count} subscribers")
+        }
     }
     pub fn likes(&self, count: &str) -> String {
-        format!("{count} likes")
+        if self.is_arabic {
+            format!("{count} إعجاب")
+        } else {
+            format!("{count} likes")
+        }
     }
     pub fn videos_count(&self, count: usize) -> String {
-        format!("{count} videos")
+        if self.is_arabic {
+            format!("{count} فيديو")
+        } else {
+            format!("{count} videos")
+        }
     }
     pub fn stage_home(&self) -> String {
         "Home feed arrives in Phase 9.".to_string()
@@ -262,6 +577,14 @@ mod tests {
         assert!(!strings.app_name.is_empty());
         assert_eq!(strings.categories.len(), 7);
         assert!(strings.stage_search("rust").contains("rust"));
-        assert_eq!(Language::from_code("ar"), Language::En);
+        assert_eq!(Language::from_code("ar"), Language::Ar);
+        for catalog in [Strings::en(), Strings::ar()] {
+            assert!(
+                catalog
+                    .all_values()
+                    .iter()
+                    .all(|value| !value.trim().is_empty())
+            );
+        }
     }
 }

@@ -7,6 +7,7 @@ pub mod home;
 pub mod library;
 pub mod playlist;
 pub mod search;
+pub mod settings;
 pub mod watch;
 
 use gpui::{AnyElement, div, prelude::*, px};

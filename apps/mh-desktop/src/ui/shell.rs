@@ -14,8 +14,8 @@ use mh_youtube::{FeedCategory, SearchFilter, VideoCard};
 use crate::bridge::TokioBridge;
 use crate::engines::Engines;
 use crate::state::{LoadState, Route, Toast, ToastKind, UiState};
-use crate::strings::Strings;
-use crate::theme::{RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, TEXT_XL, Theme};
+use crate::strings::{Language, Strings};
+use crate::theme::{RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, Theme, ThemeMode};
 use crate::thumb_cache::ThumbCacheEntity;
 use crate::ui::components::sidebar::render_sidebar;
 use crate::ui::components::topbar::render_topbar;
@@ -27,6 +27,7 @@ pub struct AppShell {
     pub state: UiState,
     pub focus_handle: FocusHandle,
     pub omnibar: Entity<TextInput>,
+    pub folder_input: Entity<TextInput>,
     pub thumbs: ThumbCacheEntity,
     active_fetch: Option<tokio::task::AbortHandle>,
 }
@@ -46,6 +47,10 @@ impl AppShell {
             }
         })
         .detach();
+        let folder_input = {
+            let initial = state.settings.download_dir.display().to_string();
+            cx.new(|cx| TextInput::new("", &initial, cx))
+        };
         let thumbs = {
             let engine = Engines::global(cx).thumbnails.clone();
             cx.new(|_| crate::thumb_cache::ThumbCache::new(engine))
@@ -54,6 +59,7 @@ impl AppShell {
             state,
             focus_handle: cx.focus_handle(),
             omnibar,
+            folder_input,
             thumbs,
             active_fetch: None,
         };
@@ -63,7 +69,11 @@ impl AppShell {
     }
 
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        let entering_settings = route == Route::Settings;
         self.state.route = route;
+        if entering_settings {
+            self.refresh_thumb_cache_size(cx);
+        }
         cx.notify();
     }
 
@@ -461,6 +471,173 @@ impl AppShell {
         cx.notify();
     }
 
+    fn persist_settings(&mut self, cx: &mut Context<Self>) {
+        let storage = Engines::global(cx).storage.clone();
+        let settings = self.state.settings.clone();
+        TokioBridge::spawn_detached(cx, async move {
+            let _ = storage.save_settings(&settings).await;
+        });
+    }
+
+    pub fn set_theme_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
+        self.state.settings.dark_mode = dark;
+        Theme::set_mode(
+            if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            cx,
+        );
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.state.settings.language_code = language.code().to_string();
+        cx.set_global(Strings::for_language(language));
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_default_preset(&mut self, preset: QualityPreset, cx: &mut Context<Self>) {
+        self.state.settings.default_preset = preset.key();
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_max_concurrent(&mut self, count: u8, cx: &mut Context<Self>) {
+        self.state.settings.max_concurrent_downloads = count;
+        let downloader = Engines::global(cx).downloader.clone();
+        let dir = self.state.settings.download_dir.clone();
+        TokioBridge::spawn_detached(cx, async move {
+            downloader.update_preferences(dir, usize::from(count)).await;
+        });
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub fn apply_download_folder(&mut self, dir: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.state.settings.download_dir = dir.clone();
+        let downloader = Engines::global(cx).downloader.clone();
+        let count = usize::from(self.state.settings.max_concurrent_downloads);
+        TokioBridge::spawn_detached(cx, async move {
+            downloader.update_preferences(dir, count).await;
+        });
+        self.persist_settings(cx);
+        self.state.toast = Some(Toast {
+            kind: ToastKind::Success,
+            message: Strings::global(cx).settings_saved.to_string(),
+        });
+        cx.notify();
+    }
+
+    pub fn refresh_toolchain(&mut self, cx: &mut Context<Self>) {
+        let engines = Engines::global(cx).clone();
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move {
+                let snapshot = engines.tools.inspect_all().await;
+                engines
+                    .downloader
+                    .update_tool_paths(
+                        snapshot.ytdlp_path().map(|path| path.to_path_buf()),
+                        snapshot.ffmpeg_path().map(|path| path.to_path_buf()),
+                        snapshot.deno_path().map(|path| path.to_path_buf()),
+                    )
+                    .await;
+                snapshot
+            },
+            |shell, snapshot, cx| {
+                shell.state.toolchain = snapshot;
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn install_tool(&mut self, kind: mh_tools::ToolKind, cx: &mut Context<Self>) {
+        let engines = Engines::global(cx).clone();
+        let (sender, receiver) = async_channel::bounded::<mh_tools::InstallProgress>(64);
+        cx.spawn(async move |shell, cx| {
+            while let Ok(progress) = receiver.recv().await {
+                let done = progress.done;
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.state.tool_installs.insert(kind, progress);
+                    cx.notify();
+                });
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move { engines.tools.install_or_update(kind, Some(sender)).await },
+            move |shell, result, cx| {
+                shell.state.tool_installs.remove(&kind);
+                let strings = *Strings::global(cx);
+                shell.state.toast = Some(match result {
+                    Ok(_) => Toast {
+                        kind: ToastKind::Success,
+                        message: strings.tool_installed.to_string(),
+                    },
+                    Err(_) => Toast {
+                        kind: ToastKind::Error,
+                        message: strings.tool_install_failed.to_string(),
+                    },
+                });
+                shell.refresh_toolchain(cx);
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    pub fn refresh_thumb_cache_size(&mut self, cx: &mut Context<Self>) {
+        let thumbnails = Engines::global(cx).thumbnails.clone();
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move { thumbnails.cache_size_bytes().await },
+            |shell, bytes, cx| {
+                shell.state.thumb_cache_bytes = bytes;
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn clear_thumb_cache(&mut self, cx: &mut Context<Self>) {
+        let thumbnails = Engines::global(cx).thumbnails.clone();
+        self.thumbs.update(cx, |cache, _| cache.reset());
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move {
+                let _ = thumbnails.clear_cache().await;
+                thumbnails.cache_size_bytes().await
+            },
+            |shell, bytes, cx| {
+                shell.state.thumb_cache_bytes = bytes;
+                shell.state.toast = Some(Toast {
+                    kind: ToastKind::Success,
+                    message: Strings::global(cx).cache_cleared.to_string(),
+                });
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn clear_search_history(&mut self, cx: &mut Context<Self>) {
+        let storage = Engines::global(cx).storage.clone();
+        TokioBridge::spawn_detached(cx, async move {
+            let _ = storage.clear_search_history().await;
+        });
+        self.state.toast = Some(Toast {
+            kind: ToastKind::Success,
+            message: Strings::global(cx).search_history_cleared.to_string(),
+        });
+        cx.notify();
+    }
+
     pub fn toggle_subscription(
         &mut self,
         channel_id: String,
@@ -523,7 +700,7 @@ impl AppShell {
         .detach();
     }
 
-    fn render_stage(&mut self, theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_stage(&mut self, _theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         match self.state.route.clone() {
             Route::Home => crate::ui::views::home::render(self, cx),
             Route::Search { .. } => crate::ui::views::search::render(self, cx),
@@ -532,44 +709,11 @@ impl AppShell {
             Route::Watch { .. } => crate::ui::views::watch::render_watch(self, cx),
             Route::Downloads => crate::ui::views::downloads::render(self, cx),
             Route::Library => crate::ui::views::library::render(self, cx),
+            Route::Settings => crate::ui::views::settings::render(self, cx),
             Route::ExternalUrl { url } => {
                 let url = url.clone();
                 crate::ui::views::watch::render_external(self, &url, cx)
             }
-            _ => {
-                let strings = *Strings::global(cx);
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SP_SM))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_XL))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(self.stage_label(&strings)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_LG))
-                            .text_color(theme.text_muted)
-                            .child(strings.stage_coming),
-                    )
-                    .into_any_element()
-            }
-        }
-    }
-
-    fn stage_label(&self, strings: &Strings) -> String {
-        match &self.state.route {
-            Route::Home => strings.stage_home(),
-            Route::Search { query } => strings.stage_search(query),
-            Route::Watch { video_id } => strings.stage_watch(video_id),
-            Route::ExternalUrl { url } => strings.stage_external(url),
-            Route::Channel { channel_ref } => strings.stage_channel(channel_ref),
-            Route::Playlist { playlist_id } => strings.stage_playlist(playlist_id),
-            Route::Downloads => strings.stage_downloads(),
-            Route::Library => strings.stage_library(),
-            Route::Settings => strings.stage_settings(),
         }
     }
 }

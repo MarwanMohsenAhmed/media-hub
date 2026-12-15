@@ -232,6 +232,13 @@ impl StorageEngine {
         rows.iter().map(history_from_row).collect()
     }
 
+    pub async fn clear_search_history(&self) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM search_history")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn clear_history(&self) -> Result<(), StorageError> {
         sqlx::query("DELETE FROM watch_history")
             .execute(&self.pool)

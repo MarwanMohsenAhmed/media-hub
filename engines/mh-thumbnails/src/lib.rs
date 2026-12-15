@@ -213,6 +213,49 @@ impl ThumbnailEngine {
     /// were deleted. Subdirectories and in-flight `.tmp_*` files
     /// are ignored. Directory work runs on a blocking thread so it
     /// never stalls async tasks.
+    /// Total bytes of cached thumbnails on disk.
+    pub async fn cache_size_bytes(&self) -> u64 {
+        let cache_dir = self.cache_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::read_dir(&cache_dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok())
+                        .filter(|entry| !entry.file_name().to_string_lossy().starts_with(".tmp_"))
+                        .filter_map(|entry| entry.metadata().ok())
+                        .filter(|metadata| metadata.is_file())
+                        .map(|metadata| metadata.len())
+                        .sum()
+                })
+                .unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0)
+    }
+
+    /// Delete every cached thumbnail file. Returns how many
+    /// files were removed.
+    pub async fn clear_cache(&self) -> Result<usize, ThumbnailError> {
+        let cache_dir = self.cache_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut removed = 0;
+            for entry in std::fs::read_dir(&cache_dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    std::fs::remove_file(entry.path())?;
+                    removed += 1;
+                }
+            }
+            Ok(removed)
+        })
+        .await
+        .map_err(|error| {
+            ThumbnailError::Io(std::io::Error::other(format!(
+                "clear cache task failed: {error}"
+            )))
+        })?
+    }
+
     pub async fn prune_to_max_bytes(&self, max_bytes: u64) -> Result<usize, ThumbnailError> {
         let cache_dir = self.cache_dir.clone();
         tokio::task::spawn_blocking(move || prune_dir(&cache_dir, max_bytes))
