@@ -21,6 +21,11 @@ pub enum Icon {
     Close,
     Folder,
     Trash,
+    Check,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
 }
 
 type Pt = (f32, f32);
@@ -122,6 +127,26 @@ fn lines(icon: Icon) -> Vec<Vec<Pt>> {
             vec![(3.5, 10.), (3.6, 10.)],
             vec![(3.5, 15.), (3.6, 15.)],
         ],
+        Icon::Check => vec![vec![(4.5, 10.5), (8.5, 14.5), (16., 6.)]],
+        Icon::WindowMinimize => vec![vec![(4.5, 10.5), (15.5, 10.5)]],
+        Icon::WindowMaximize => vec![vec![(5., 5.), (15., 5.), (15., 15.), (5., 15.), (5., 5.)]],
+        Icon::WindowRestore => vec![
+            vec![
+                (4.5, 7.5),
+                (12.5, 7.5),
+                (12.5, 15.5),
+                (4.5, 15.5),
+                (4.5, 7.5),
+            ],
+            vec![
+                (7.5, 7.5),
+                (7.5, 4.5),
+                (15.5, 4.5),
+                (15.5, 12.5),
+                (12.5, 12.5),
+            ],
+        ],
+        Icon::WindowClose => vec![vec![(5., 5.), (15., 15.)], vec![(15., 5.), (5., 15.)]],
     }
 }
 
@@ -137,13 +162,19 @@ fn circles(icon: Icon) -> Vec<(f32, f32, f32)> {
 /// Render `icon` at `size` px in `color`, stroke width scaled to
 /// the 20-unit design grid.
 pub fn icon(icon: Icon, size: f32, color: Rgba) -> impl gpui::IntoElement {
+    let stroke_units = match icon {
+        Icon::WindowMinimize | Icon::WindowMaximize | Icon::WindowRestore | Icon::WindowClose => {
+            1.4
+        }
+        _ => 1.8,
+    };
     canvas(
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window, _| {
             let scale = size / 20.0;
             let origin = bounds.origin;
             let to_point = |(x, y): Pt| point(origin.x + px(x * scale), origin.y + px(y * scale));
-            let mut builder = PathBuilder::stroke(px(1.8 * scale));
+            let mut builder = PathBuilder::stroke(px(stroke_units * scale));
             for line in lines(icon) {
                 for (index, pt) in line.into_iter().enumerate() {
                     if index == 0 {

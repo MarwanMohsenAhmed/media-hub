@@ -1,15 +1,18 @@
-//! Downloads manager: filter tabs, live progress, and full
-//! pause/resume/cancel/play/folder/remove controls. All queue
-//! logic stays in mh-downloader; this view renders state and
-//! calls AppShell controllers.
+//! Downloads manager: YouTube-matched filter chips, live progress,
+//! and full pause/resume/cancel/play/folder/remove controls keyed
+//! by stable job IDs.
 
-use gpui::{AnyElement, Context, ObjectFit, Rgba, div, img, prelude::*, px, relative};
+use gpui::{
+    AnyElement, Context, FontWeight, ObjectFit, Rgba, SharedString, div, img, prelude::*, px,
+    relative,
+};
 use mh_downloader::types::{DownloadJob, JobStatus, format_bytes, format_speed};
 
 use crate::state::DownloadTab;
 use crate::strings::Strings;
 use crate::theme::{
-    RADIUS_MD, SP_LG, SP_MD, SP_SM, SP_XS, TEXT_BASE, TEXT_LG, TEXT_SM, TEXT_XL, Theme,
+    RADIUS_LG, RADIUS_SM, SP_LG, SP_MD, SP_SM, SP_XS, TEXT_2XL, TEXT_BASE, TEXT_LG, TEXT_SM,
+    TEXT_XS, Theme,
 };
 use crate::thumb_cache::ThumbState;
 use crate::ui::icons::{Icon, icon};
@@ -48,7 +51,7 @@ fn action_button(
         .child(
             div()
                 .text_size(px(TEXT_SM))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(fg)
                 .child(label),
         )
@@ -98,16 +101,16 @@ fn telemetry(job: &DownloadJob, strings: Strings) -> String {
 fn job_row(
     shell: &mut AppShell,
     job: &DownloadJob,
-    idx: usize,
     theme: Theme,
     strings: Strings,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
     let thumb: AnyElement = if job.thumbnail_url.trim().is_empty() {
         div()
-            .w(px(96.))
-            .h(px(54.))
-            .rounded(px(RADIUS_MD))
+            .w(px(112.))
+            .h(px(63.))
+            .flex_none()
+            .rounded(px(RADIUS_SM))
             .bg(theme.thumb)
             .flex()
             .items_center()
@@ -120,15 +123,17 @@ fn job_row(
             .update(cx, |cache, cx| cache.get_or_request(&job.thumbnail_url, cx))
         {
             ThumbState::Ready(path) => img(path)
-                .w(px(96.))
-                .h(px(54.))
-                .rounded(px(RADIUS_MD))
+                .w(px(112.))
+                .h(px(63.))
+                .flex_none()
+                .rounded(px(RADIUS_SM))
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
             _ => div()
-                .w(px(96.))
-                .h(px(54.))
-                .rounded(px(RADIUS_MD))
+                .w(px(112.))
+                .h(px(63.))
+                .flex_none()
+                .rounded(px(RADIUS_SM))
                 .bg(theme.thumb)
                 .into_any_element(),
         }
@@ -140,16 +145,28 @@ fn job_row(
             let pause_id = id.clone();
             let cancel_id = id.clone();
             vec![
-                action_button(("pause", idx), Icon::Pause, strings.pause, false, theme)
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.pause_download(pause_id.clone(), cx);
-                    }))
-                    .into_any_element(),
-                action_button(("cancel", idx), Icon::Close, strings.cancel, false, theme)
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.cancel_download(cancel_id.clone(), cx);
-                    }))
-                    .into_any_element(),
+                action_button(
+                    SharedString::from(format!("pause-{id}")),
+                    Icon::Pause,
+                    strings.pause,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.pause_download(pause_id.clone(), cx);
+                }))
+                .into_any_element(),
+                action_button(
+                    SharedString::from(format!("cancel-{id}")),
+                    Icon::Close,
+                    strings.cancel,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.cancel_download(cancel_id.clone(), cx);
+                }))
+                .into_any_element(),
             ]
         }
         JobStatus::Paused | JobStatus::Failed | JobStatus::Cancelled => {
@@ -161,16 +178,28 @@ fn job_row(
                 strings.resume
             };
             vec![
-                action_button(("resume", idx), Icon::Play, label, true, theme)
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.resume_download(resume_id.clone(), cx);
-                    }))
-                    .into_any_element(),
-                action_button(("remove", idx), Icon::Trash, strings.remove, false, theme)
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.remove_download(remove_id.clone(), cx);
-                    }))
-                    .into_any_element(),
+                action_button(
+                    SharedString::from(format!("resume-{id}")),
+                    Icon::Play,
+                    label,
+                    true,
+                    theme,
+                )
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.resume_download(resume_id.clone(), cx);
+                }))
+                .into_any_element(),
+                action_button(
+                    SharedString::from(format!("remove-{id}")),
+                    Icon::Trash,
+                    strings.remove,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.remove_download(remove_id.clone(), cx);
+                }))
+                .into_any_element(),
             ]
         }
         JobStatus::Completed => {
@@ -182,15 +211,21 @@ fn job_row(
             let mut buttons = Vec::new();
             if let Some(path) = output_path {
                 buttons.push(
-                    action_button(("play", idx), Icon::Play, strings.play, true, theme)
-                        .on_click(cx.listener(move |_, _, _, _| open_path_in_os(&path)))
-                        .into_any_element(),
+                    action_button(
+                        SharedString::from(format!("play-{id}")),
+                        Icon::Play,
+                        strings.play,
+                        true,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |_, _, _, _| open_path_in_os(&path)))
+                    .into_any_element(),
                 );
             }
             if let Some(folder) = parent {
                 buttons.push(
                     action_button(
-                        ("folder", idx),
+                        SharedString::from(format!("folder-{id}")),
                         Icon::Folder,
                         strings.open_folder,
                         false,
@@ -201,11 +236,17 @@ fn job_row(
                 );
             }
             buttons.push(
-                action_button(("remove", idx), Icon::Trash, strings.remove, false, theme)
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.remove_download(remove_id.clone(), cx);
-                    }))
-                    .into_any_element(),
+                action_button(
+                    SharedString::from(format!("remove-{id}")),
+                    Icon::Trash,
+                    strings.remove,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.remove_download(remove_id.clone(), cx);
+                }))
+                .into_any_element(),
             );
             buttons
         }
@@ -217,8 +258,8 @@ fn job_row(
         .flex_col()
         .gap(px(SP_SM))
         .p(px(SP_MD))
-        .rounded(px(RADIUS_MD))
-        .bg(theme.surface)
+        .rounded(px(RADIUS_LG))
+        .bg(theme.elevated)
         .border_1()
         .border_color(theme.border)
         .child(
@@ -233,6 +274,7 @@ fn job_row(
                         .flex_col()
                         .gap(px(SP_XS))
                         .flex_1()
+                        .overflow_hidden()
                         .child(
                             div()
                                 .flex()
@@ -241,7 +283,7 @@ fn job_row(
                                 .child(
                                     div()
                                         .text_size(px(TEXT_BASE))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.text_primary)
                                         .child(job.title.clone()),
                                 )
@@ -250,8 +292,8 @@ fn job_row(
                                         .px(px(SP_SM))
                                         .py(px(2.))
                                         .rounded(px(999.))
-                                        .bg(theme.badge)
-                                        .text_size(px(TEXT_SM))
+                                        .bg(theme.card)
+                                        .text_size(px(TEXT_XS))
                                         .text_color(theme.text_secondary)
                                         .child(job.preset.label()),
                                 ),
@@ -263,17 +305,17 @@ fn job_row(
                                 .child(telemetry(job, strings)),
                         ),
                 )
-                .child(div().flex().gap(px(SP_SM)).children(actions)),
+                .child(div().flex().flex_none().gap(px(SP_SM)).children(actions)),
         )
         .child(
             div()
                 .w_full()
-                .h(px(5.))
+                .h(px(4.))
                 .rounded(px(999.))
                 .bg(theme.card)
                 .child(
                     div()
-                        .h(px(5.))
+                        .h(px(4.))
                         .w(relative(job.progress.clamp(0.0, 1.0)))
                         .rounded(px(999.))
                         .bg(color),
@@ -318,24 +360,30 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
             let selected = shell.state.download_tab == tab;
             div()
                 .id(("download-tab", idx))
+                .flex()
+                .items_center()
+                .h(px(32.))
                 .px(px(SP_MD))
-                .py(px(SP_SM))
-                .rounded(px(999.))
-                .bg(if selected { theme.primary } else { theme.card })
-                .text_size(px(TEXT_SM))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .rounded(px(RADIUS_SM))
+                .bg(if selected {
+                    theme.chip_active_bg
+                } else {
+                    theme.card
+                })
+                .text_size(px(TEXT_BASE))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
                 .text_color(if selected {
-                    theme.on_primary
+                    theme.chip_active_text
                 } else {
                     theme.text_primary
                 })
                 .cursor_pointer()
-                .hover(move |style| {
-                    style.bg(if selected {
-                        theme.primary_hover
-                    } else {
-                        theme.card_hover
-                    })
+                .when(!selected, |el| {
+                    el.hover(move |style| style.bg(theme.card_hover))
                 })
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.state.download_tab = tab;
@@ -363,8 +411,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
         .collect();
     let rows: Vec<AnyElement> = visible
         .iter()
-        .enumerate()
-        .map(|(idx, job)| job_row(shell, job, idx, theme, strings, cx))
+        .map(|job| job_row(shell, job, theme, strings, cx))
         .collect();
 
     div()
@@ -378,8 +425,8 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(TEXT_XL))
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_size(px(TEXT_2XL))
+                        .font_weight(FontWeight::BOLD)
                         .text_color(theme.text_primary)
                         .child(strings.downloads_title),
                 )
@@ -394,13 +441,13 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                     .on_click(cx.listener(move |_, _, _, _| open_path_in_os(&download_dir))),
                 ),
         )
-        .child(div().flex().gap(px(SP_SM)).children(tab_pills))
+        .child(div().flex().gap(px(SP_MD)).children(tab_pills))
         .children(if rows.is_empty() {
             Some(
                 div()
-                    .p(px(SP_LG))
-                    .rounded(px(RADIUS_MD))
-                    .bg(theme.card)
+                    .p(px(20.))
+                    .rounded(px(RADIUS_LG))
+                    .bg(theme.elevated)
                     .border_1()
                     .border_color(theme.border)
                     .text_size(px(TEXT_LG))

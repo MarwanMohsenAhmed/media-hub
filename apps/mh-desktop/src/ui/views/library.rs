@@ -1,12 +1,14 @@
 //! Library view: watch history and subscriptions, both backed
 //! by mh-storage and hydrated at startup.
 
-use gpui::{AnyElement, Context, ObjectFit, div, img, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, ObjectFit, div, img, prelude::*, px};
 use mh_youtube::VideoCard;
 
 use crate::state::LibraryTab;
 use crate::strings::Strings;
-use crate::theme::{RADIUS_MD, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, TEXT_SM, TEXT_XL, Theme};
+use crate::theme::{
+    RADIUS_LG, RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_2XL, TEXT_BASE, TEXT_LG, TEXT_SM, Theme,
+};
 use crate::thumb_cache::ThumbState;
 use crate::ui::components::video_card;
 use crate::ui::icons::{Icon, icon};
@@ -18,9 +20,9 @@ fn empty_state(message: &'static str, theme: Theme) -> AnyElement {
         .flex_col()
         .items_center()
         .gap(px(SP_MD))
-        .p(px(SP_LG))
-        .rounded(px(RADIUS_MD))
-        .bg(theme.card)
+        .p(px(24.))
+        .rounded(px(RADIUS_LG))
+        .bg(theme.elevated)
         .border_1()
         .border_color(theme.border)
         .child(icon(Icon::Library, 32., theme.text_muted))
@@ -55,24 +57,30 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
             let selected = shell.state.library_tab == tab;
             div()
                 .id(("library-tab", idx))
+                .flex()
+                .items_center()
+                .h(px(32.))
                 .px(px(SP_MD))
-                .py(px(SP_SM))
-                .rounded(px(999.))
-                .bg(if selected { theme.primary } else { theme.card })
-                .text_size(px(TEXT_SM))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .rounded(px(RADIUS_SM))
+                .bg(if selected {
+                    theme.chip_active_bg
+                } else {
+                    theme.card
+                })
+                .text_size(px(TEXT_BASE))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
                 .text_color(if selected {
-                    theme.on_primary
+                    theme.chip_active_text
                 } else {
                     theme.text_primary
                 })
                 .cursor_pointer()
-                .hover(move |style| {
-                    style.bg(if selected {
-                        theme.primary_hover
-                    } else {
-                        theme.card_hover
-                    })
+                .when(!selected, |el| {
+                    el.hover(move |style| style.bg(theme.card_hover))
                 })
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.state.library_tab = tab;
@@ -104,7 +112,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                     .child(
                         div()
                             .text_size(px(TEXT_SM))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.error)
                             .child(strings.clear_history),
                     )
@@ -163,6 +171,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                             div()
                                 .w(px(56.))
                                 .h(px(56.))
+                                .flex_none()
                                 .rounded(px(999.))
                                 .bg(theme.thumb)
                                 .flex()
@@ -178,12 +187,14 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                 ThumbState::Ready(path) => img(path)
                                     .w(px(56.))
                                     .h(px(56.))
+                                    .flex_none()
                                     .rounded(px(999.))
                                     .object_fit(ObjectFit::Cover)
                                     .into_any_element(),
                                 _ => div()
                                     .w(px(56.))
                                     .h(px(56.))
+                                    .flex_none()
                                     .rounded(px(999.))
                                     .bg(theme.thumb)
                                     .into_any_element(),
@@ -198,12 +209,12 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                             .gap(px(SP_MD))
                             .w(px(340.))
                             .p(px(SP_MD))
-                            .rounded(px(RADIUS_MD))
-                            .bg(theme.surface)
+                            .rounded(px(RADIUS_LG))
+                            .bg(theme.elevated)
                             .border_1()
                             .border_color(theme.border)
                             .cursor_pointer()
-                            .hover(move |style| style.bg(theme.card_hover))
+                            .hover(move |style| style.bg(theme.card))
                             .on_click(cx.listener(move |shell, _, _, cx| {
                                 shell.open_channel(open_id.clone(), cx);
                             }))
@@ -212,7 +223,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                 div()
                                     .flex_1()
                                     .text_size(px(TEXT_BASE))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .child(sub.name.clone()),
                             )
@@ -224,7 +235,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                     .rounded(px(999.))
                                     .bg(theme.card)
                                     .text_size(px(TEXT_SM))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .cursor_pointer()
                                     .hover(move |style| style.bg(theme.card_hover))
@@ -258,14 +269,14 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(TEXT_XL))
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_size(px(TEXT_2XL))
+                        .font_weight(FontWeight::BOLD)
                         .text_color(theme.text_primary)
                         .child(strings.library_title),
                 )
                 .children(clear_button),
         )
-        .child(div().flex().gap(px(SP_SM)).children(tab_pills))
+        .child(div().flex().gap(px(SP_MD)).children(tab_pills))
         .child(body)
         .into_any_element()
 }

@@ -1,7 +1,6 @@
 //! Application shell: omni-bar routing, download event
-//! listening with persistence, and the 3-zone layout (top bar,
-//! sidebar + stage, toast). All nine stage views are real; see ui/views.
-//! 
+//! listening with persistence, and the 3-zone YouTube layout
+//! (56px custom titlebar masthead, guide sidebar + stage, toast).
 
 use gpui::{Context, Entity, FocusHandle, Focusable, Window, actions, div, prelude::*, px};
 use mh_downloader::types::{DownloadJob, DownloadRequest, QualityPreset};
@@ -15,10 +14,11 @@ use crate::bridge::TokioBridge;
 use crate::engines::Engines;
 use crate::state::{LoadState, Route, Toast, ToastKind, UiState};
 use crate::strings::{Language, Strings};
-use crate::theme::{RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, Theme, ThemeMode};
+use crate::theme::{FONT_UI, RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, Theme, ThemeMode};
 use crate::thumb_cache::ThumbCacheEntity;
 use crate::ui::components::sidebar::render_sidebar;
 use crate::ui::components::topbar::render_topbar;
+use crate::ui::icons::{Icon, icon};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 
 actions!(mh_v3, [FocusOmniBar, ToggleSidebar, OpenDownloads]);
@@ -40,7 +40,9 @@ impl Focusable for AppShell {
 
 impl AppShell {
     pub fn new(state: UiState, cx: &mut Context<Self>) -> Self {
-        let omnibar = cx.new(|cx| TextInput::new(Strings::global(cx).omnibar_placeholder, "", cx));
+        let omnibar = cx.new(|cx| {
+            TextInput::new(Strings::global(cx).omnibar_placeholder, "", cx).with_split_left()
+        });
         cx.subscribe(&omnibar, |shell, _input, event, cx| {
             if let TextInputEvent::Submit(raw) = event {
                 shell.route_omnibar(raw.clone(), cx);
@@ -243,6 +245,7 @@ impl AppShell {
         };
         self.state.channel = LoadState::Loading;
         self.state.channel_cursor = None;
+        self.state.channel_loading_more = false;
         let youtube = Engines::global(cx).youtube.clone();
         self.active_fetch = Some(TokioBridge::spawn_abortable(
             cx,
@@ -265,6 +268,39 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn load_more_channel(&mut self, cx: &mut Context<Self>) {
+        if self.state.channel_loading_more {
+            return;
+        }
+        let Some(cursor) = self.state.channel_cursor.clone() else {
+            return;
+        };
+        self.state.channel_loading_more = true;
+        let youtube = Engines::global(cx).youtube.clone();
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move { youtube.fetch_more_videos(&cursor).await },
+            |shell, result, cx| {
+                shell.state.channel_loading_more = false;
+                match result {
+                    Ok(page) => {
+                        shell.state.channel_cursor = page.next_cursor;
+                        if let LoadState::Ready(info) = &mut shell.state.channel {
+                            for video in page.items {
+                                if !info.videos.iter().any(|item| item.id == video.id) {
+                                    info.videos.push(video);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => shell.toast_error(cx),
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
     pub fn open_playlist(&mut self, playlist_id: String, cx: &mut Context<Self>) {
         self.cancel_active_fetch();
         self.state.route = Route::Playlist {
@@ -272,6 +308,7 @@ impl AppShell {
         };
         self.state.playlist = LoadState::Loading;
         self.state.playlist_cursor = None;
+        self.state.playlist_loading_more = false;
         let youtube = Engines::global(cx).youtube.clone();
         self.active_fetch = Some(TokioBridge::spawn_abortable(
             cx,
@@ -294,6 +331,39 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn load_more_playlist(&mut self, cx: &mut Context<Self>) {
+        if self.state.playlist_loading_more {
+            return;
+        }
+        let Some(cursor) = self.state.playlist_cursor.clone() else {
+            return;
+        };
+        self.state.playlist_loading_more = true;
+        let youtube = Engines::global(cx).youtube.clone();
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move { youtube.fetch_more_videos(&cursor).await },
+            |shell, result, cx| {
+                shell.state.playlist_loading_more = false;
+                match result {
+                    Ok(page) => {
+                        shell.state.playlist_cursor = page.next_cursor;
+                        if let LoadState::Ready(info) = &mut shell.state.playlist {
+                            for video in page.items {
+                                if !info.videos.iter().any(|item| item.id == video.id) {
+                                    info.videos.push(video);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => shell.toast_error(cx),
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
     pub fn open_watch(&mut self, video_id: String, cx: &mut Context<Self>) {
         self.cancel_active_fetch();
         self.state.route = Route::Watch {
@@ -307,6 +377,7 @@ impl AppShell {
             cx,
             async move { youtube.get_video_info(&video_id).await },
             |shell, result, cx| {
+                shell.active_fetch = None;
                 match result {
                     Ok(info) => {
                         let entry = StoredHistoryItem {
@@ -355,6 +426,7 @@ impl AppShell {
             cx,
             async move { downloader.probe(&url).await },
             |shell, result, cx| {
+                shell.active_fetch = None;
                 match result {
                     Ok(media) => shell.state.probe = LoadState::Ready(media),
                     Err(error) => {
@@ -495,7 +567,12 @@ impl AppShell {
 
     pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.state.settings.language_code = language.code().to_string();
-        cx.set_global(Strings::for_language(language));
+        let strings = Strings::for_language(language);
+        let placeholder = strings.omnibar_placeholder;
+        cx.set_global(strings);
+        self.omnibar.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, cx);
+        });
         self.persist_settings(cx);
         cx.notify();
     }
@@ -518,7 +595,11 @@ impl AppShell {
     }
 
     pub fn apply_download_folder(&mut self, dir: std::path::PathBuf, cx: &mut Context<Self>) {
+        let display = dir.display().to_string();
         self.state.settings.download_dir = dir.clone();
+        self.folder_input.update(cx, |input, cx| {
+            input.set_value(display, cx);
+        });
         let downloader = Engines::global(cx).downloader.clone();
         let count = usize::from(self.state.settings.max_concurrent_downloads);
         TokioBridge::spawn_detached(cx, async move {
@@ -742,10 +823,12 @@ fn job_to_stored(job: &DownloadJob) -> StoredDownload {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *Theme::global(cx);
+        let is_maximized = window.is_maximized();
         let mut root = div()
             .id("app-shell")
+            .font_family(FONT_UI)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|shell, _: &ToggleSidebar, _window, cx| {
                 shell.toggle_sidebar(cx);
@@ -762,7 +845,8 @@ impl Render for AppShell {
             .size_full()
             .bg(theme.background)
             .text_color(theme.text_primary)
-            .child(render_topbar(self.omnibar.clone(), theme, cx));
+            .child(render_topbar(self.omnibar.clone(), is_maximized, theme, cx));
+
         if !self.state.toolchain.all_ready() {
             root = root.child(
                 div()
@@ -771,7 +855,9 @@ impl Render for AppShell {
                     .justify_between()
                     .px(px(SP_LG))
                     .py(px(SP_SM))
-                    .bg(theme.badge)
+                    .bg(theme.elevated)
+                    .border_b_1()
+                    .border_color(theme.border)
                     .text_size(px(TEXT_BASE))
                     .text_color(theme.text_primary)
                     .child(Strings::global(cx).setup_banner)
@@ -780,7 +866,7 @@ impl Render for AppShell {
                             .id("setup-banner-button")
                             .px(px(SP_MD))
                             .py(px(SP_SM))
-                            .rounded(px(RADIUS_SM))
+                            .rounded(px(999.))
                             .bg(theme.primary)
                             .text_color(theme.on_primary)
                             .cursor_pointer()
@@ -792,10 +878,12 @@ impl Render for AppShell {
                     ),
             );
         }
+
         root = root.child(
             div()
                 .flex()
                 .flex_1()
+                .overflow_hidden()
                 .child(render_sidebar(
                     self.state.sidebar_collapsed,
                     &self.state.route.clone(),
@@ -808,10 +896,12 @@ impl Render for AppShell {
                         .id("main-stage")
                         .flex_1()
                         .overflow_y_scroll()
-                        .p(px(SP_LG))
+                        .px(px(24.))
+                        .py(px(SP_MD))
                         .child(self.render_stage(theme, cx)),
                 ),
         );
+
         if let Some(toast) = self.state.toast.clone() {
             let color = match toast.kind {
                 ToastKind::Info => theme.primary,
@@ -825,7 +915,7 @@ impl Render for AppShell {
                     .justify_between()
                     .px(px(SP_LG))
                     .py(px(SP_SM))
-                    .bg(theme.surface)
+                    .bg(theme.elevated)
                     .border_t_1()
                     .border_color(color)
                     .text_size(px(TEXT_BASE))
@@ -833,14 +923,19 @@ impl Render for AppShell {
                     .child(
                         div()
                             .id("toast-dismiss")
-                            .px(px(SP_MD))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.))
+                            .h(px(28.))
+                            .rounded(px(RADIUS_SM))
                             .cursor_pointer()
-                            .text_color(theme.text_secondary)
+                            .hover(|el| el.bg(theme.card_hover))
                             .on_click(cx.listener(|shell, _event, _window, cx| {
                                 shell.state.toast = None;
                                 cx.notify();
                             }))
-                            .child("✕"),
+                            .child(icon(Icon::Close, 14., theme.text_secondary)),
                     ),
             );
         }

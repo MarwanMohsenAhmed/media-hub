@@ -3,7 +3,8 @@
 //! Logical-order editing state (byte cursor + selection range)
 //! over a UTF-8 string, so Arabic and mixed RTL/LTR text edit
 //! correctly while GPUI's text shaping handles visual order.
-//! Rendering right-aligns when the content is RTL-dominant.
+//! Rendering right-aligns when the content is RTL-dominant and
+//! highlights active keyboard selections.
 
 use std::ops::Range;
 
@@ -12,7 +13,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 
-use crate::theme::{SP_LG, SP_SM, TEXT_BASE, Theme};
+use crate::theme::{RADIUS_SM, SP_LG, SP_SM, TEXT_BASE, Theme};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextInputEvent {
@@ -28,6 +29,8 @@ pub struct TextInput {
     cursor: usize,
     /// Selected byte range; empty means no selection.
     selection: Range<usize>,
+    /// True for YouTube's split search bar (rounded left only).
+    split_left: bool,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -52,12 +55,34 @@ impl TextInput {
             content,
             cursor,
             selection: cursor..cursor,
+            split_left: false,
         }
     }
 
-    #[allow(dead_code)] // Consumed by search/download screens.
+    /// Style as the left half of YouTube's split pill search bar.
+    pub fn with_split_left(mut self) -> Self {
+        self.split_left = true;
+        self
+    }
+
     pub fn value(&self) -> &str {
         &self.content
+    }
+
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
+    pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
+        self.content = value.into();
+        self.cursor = self.content.len();
+        self.collapse_selection();
+        cx.notify();
     }
 
     fn emit_changed(&self, cx: &mut Context<Self>) {
@@ -169,12 +194,32 @@ impl TextInput {
                 }
             }
             "home" => {
-                self.cursor = 0;
-                self.collapse_selection();
+                if modifiers.shift {
+                    let anchor = if self.selection.is_empty() {
+                        self.cursor
+                    } else {
+                        self.selection.end
+                    };
+                    self.selection = 0..anchor;
+                    self.cursor = 0;
+                } else {
+                    self.cursor = 0;
+                    self.collapse_selection();
+                }
             }
             "end" => {
-                self.cursor = self.content.len();
-                self.collapse_selection();
+                if modifiers.shift {
+                    let anchor = if self.selection.is_empty() {
+                        self.cursor
+                    } else {
+                        self.selection.start
+                    };
+                    self.selection = anchor..self.content.len();
+                    self.cursor = self.content.len();
+                } else {
+                    self.cursor = self.content.len();
+                    self.collapse_selection();
+                }
             }
             "a" if command => {
                 self.selection = 0..self.content.len();
@@ -215,7 +260,12 @@ impl TextInput {
         let rtl = self
             .content
             .chars()
-            .filter(|ch| matches!(*ch, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'))
+            .filter(|ch| {
+                matches!(
+                    *ch,
+                    '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'
+                )
+            })
             .count();
         let ltr = self
             .content
@@ -231,49 +281,84 @@ impl Render for TextInput {
         let theme = *Theme::global(cx);
         let focused = self.focus_handle.is_focused(window);
         let rtl = self.is_rtl_dominant();
-        let display = if self.content.is_empty() {
-            self.placeholder.to_string()
+        let has_selection = focused && !self.selection.is_empty();
+
+        let inner = if self.content.is_empty() {
+            div()
+                .w_full()
+                .text_color(theme.text_muted)
+                .child(self.placeholder.clone())
+                .into_any_element()
+        } else if has_selection {
+            let before = self.content[..self.selection.start].to_string();
+            let selected = self.content[self.selection.clone()].to_string();
+            let after = self.content[self.selection.end..].to_string();
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .when(rtl, |el| el.justify_end())
+                .child(before)
+                .child(
+                    div()
+                        .bg(theme.primary.alpha(0.32))
+                        .rounded(px(2.))
+                        .child(selected),
+                )
+                .child(after)
+                .into_any_element()
         } else {
             let mut text = self.content.clone();
-            if focused && self.selection.is_empty() {
+            if focused {
                 text.insert(self.cursor, '|');
             }
-            text
+            div()
+                .w_full()
+                .when(rtl, |el| el.text_right())
+                .child(text)
+                .into_any_element()
         };
-        let text_color = if self.content.is_empty() {
-            theme.text_muted
-        } else {
-            theme.text_primary
-        };
-        div()
+
+        let mut container = div()
             .id("text-input")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|input, _event, window, cx| {
+                    cx.stop_propagation();
                     window.focus(&input.focus_handle, cx);
                 }),
             )
+            .flex()
+            .items_center()
             .w_full()
+            .h(px(40.))
             .px(px(SP_LG))
-            .py(px(SP_SM))
-            .rounded(px(999.))
             .bg(theme.input)
             .border_1()
-            .border_color(if focused { theme.primary } else { theme.border })
+            .border_color(if focused {
+                theme.secondary
+            } else {
+                theme.border
+            })
             .text_size(px(TEXT_BASE))
-            .text_color(text_color)
-            .when(rtl, |el| el.text_right())
-            .child(display)
+            .text_color(theme.text_primary)
+            .overflow_hidden()
+            .child(inner);
+
+        if self.split_left {
+            container = container.rounded_l(px(999.));
+        } else {
+            container = container.rounded(px(RADIUS_SM));
+        }
+        let _ = SP_SM;
+        container
     }
 }
 
 #[cfg(test)]
 mod tests {
-    // Editing logic is exercised through the entity in live UI
-    // testing; pure boundary/RTL helpers are covered here via
-    // the same ranges the key handler uses.
     #[test]
     fn rtl_detection_ranges_cover_arabic() {
         let arabic = "مرحبا";

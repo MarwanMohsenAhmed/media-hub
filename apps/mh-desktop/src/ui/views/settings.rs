@@ -2,13 +2,15 @@
 //! appearance/language, and maintenance. Every change saves
 //! immediately through AppShell controllers.
 
-use gpui::{AnyElement, Context, div, prelude::*, px, relative};
+use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, relative};
 use mh_downloader::types::{QualityPreset, format_bytes};
 use mh_storage::types::StoredSettings;
 use mh_tools::{ToolInfo, ToolKind};
 
 use crate::strings::{Language, Strings};
-use crate::theme::{RADIUS_MD, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, TEXT_SM, TEXT_XL, Theme};
+use crate::theme::{
+    RADIUS_LG, RADIUS_MD, SP_LG, SP_MD, SP_SM, TEXT_2XL, TEXT_BASE, TEXT_LG, TEXT_SM, Theme,
+};
 use crate::ui::icons::{Icon, icon};
 use crate::ui::shell::{AppShell, open_path_in_os};
 
@@ -17,15 +19,15 @@ fn section(title: &'static str, theme: Theme, body: AnyElement) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(SP_MD))
-        .p(px(SP_LG))
-        .rounded(px(RADIUS_MD))
-        .bg(theme.surface)
+        .p(px(20.))
+        .rounded(px(RADIUS_LG))
+        .bg(theme.elevated)
         .border_1()
         .border_color(theme.border)
         .child(
             div()
                 .text_size(px(TEXT_LG))
-                .font_weight(gpui::FontWeight::BOLD)
+                .font_weight(FontWeight::BOLD)
                 .text_color(theme.text_primary)
                 .child(title),
         )
@@ -46,7 +48,7 @@ fn pill(
         .rounded(px(999.))
         .bg(if selected { theme.primary } else { theme.card })
         .text_size(px(TEXT_SM))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(if selected {
             theme.on_primary
         } else {
@@ -66,7 +68,7 @@ fn pill(
 fn label(text: &'static str, theme: Theme) -> AnyElement {
     div()
         .text_size(px(TEXT_BASE))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.text_primary)
         .child(text)
         .into_any_element()
@@ -99,7 +101,7 @@ fn tool_card(
         .flex_1()
         .p(px(SP_MD))
         .rounded(px(RADIUS_MD))
-        .bg(theme.card)
+        .bg(theme.surface)
         .border_1()
         .border_color(theme.border)
         .child(
@@ -110,7 +112,7 @@ fn tool_card(
                 .child(
                     div()
                         .text_size(px(TEXT_BASE))
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .font_weight(FontWeight::BOLD)
                         .text_color(theme.text_primary)
                         .child(kind.display_name()),
                 )
@@ -119,9 +121,9 @@ fn tool_card(
                         .px(px(SP_SM))
                         .py(px(2.))
                         .rounded(px(999.))
-                        .bg(theme.badge)
+                        .bg(theme.card)
                         .text_size(px(TEXT_SM))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(badge_color)
                         .child(if ready {
                             strings.tool_ready
@@ -135,7 +137,7 @@ fn tool_card(
                 .text_size(px(TEXT_SM))
                 .text_color(theme.text_secondary)
                 .child(if ready {
-                    format!("{version} · {source}")
+                    format!("{version} \u{b7} {source}")
                 } else {
                     source.to_string()
                 }),
@@ -148,12 +150,12 @@ fn tool_card(
                 .child(
                     div()
                         .w_full()
-                        .h(px(5.))
+                        .h(px(4.))
                         .rounded(px(999.))
-                        .bg(theme.surface)
+                        .bg(theme.card)
                         .child(
                             div()
-                                .h(px(5.))
+                                .h(px(4.))
                                 .w(relative(progress.fraction.clamp(0.0, 1.0)))
                                 .rounded(px(999.))
                                 .bg(theme.primary),
@@ -288,7 +290,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap(px(SP_SM))
-                .child(shell.folder_input.clone())
+                .child(div().flex_1().child(shell.folder_input.clone()))
                 .child(
                     pill("apply-folder", strings.apply.to_string(), true, theme).on_click(
                         cx.listener(|shell, _, _, cx| {
@@ -394,18 +396,22 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 ),
         )
         .child(
-            pill("clear-cache", strings.clear_cache.to_string(), false, theme)
-                .on_click(cx.listener(|shell, _, _, cx| shell.clear_thumb_cache(cx))),
+            div().flex().child(
+                pill("clear-cache", strings.clear_cache.to_string(), false, theme)
+                    .on_click(cx.listener(|shell, _, _, cx| shell.clear_thumb_cache(cx))),
+            ),
         )
         .child(label(strings.search_history_label, theme))
         .child(
-            pill(
-                "clear-search-history",
-                strings.clear_search_history.to_string(),
-                false,
-                theme,
-            )
-            .on_click(cx.listener(|shell, _, _, cx| shell.clear_search_history(cx))),
+            div().flex().child(
+                pill(
+                    "clear-search-history",
+                    strings.clear_search_history.to_string(),
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(|shell, _, _, cx| shell.clear_search_history(cx))),
+            ),
         )
         .into_any_element();
 
@@ -418,11 +424,11 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap(px(SP_SM))
-                .child(icon(Icon::Settings, 22., theme.primary))
+                .child(icon(Icon::Settings, 24., theme.primary))
                 .child(
                     div()
-                        .text_size(px(TEXT_XL))
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_size(px(TEXT_2XL))
+                        .font_weight(FontWeight::BOLD)
                         .text_color(theme.text_primary)
                         .child(strings.settings_title),
                 ),

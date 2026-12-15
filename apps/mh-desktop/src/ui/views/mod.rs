@@ -12,33 +12,46 @@ pub mod watch;
 
 use gpui::{AnyElement, div, prelude::*, px};
 
-use crate::theme::{RADIUS_MD, SP_LG, SP_SM, Theme};
+use crate::theme::{RADIUS_LG, SP_LG, SP_MD, SP_SM, Theme};
 
-/// Skeleton cards shown while a view loads.
+/// Skeleton cards matching the 312x176 YouTube video card grid.
 pub fn skeleton_grid(theme: Theme) -> AnyElement {
     let mut cards = div().flex().flex_wrap().gap(px(SP_LG));
-    for _ in 0..6 {
+    for _ in 0..8 {
         cards = cards.child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(SP_SM))
-                .w(px(280.))
+                .gap(px(SP_MD))
+                .w(px(312.))
                 .child(
                     div()
                         .w_full()
-                        .h(px(158.))
-                        .rounded(px(RADIUS_MD))
+                        .h(px(176.))
+                        .rounded(px(RADIUS_LG))
                         .bg(theme.thumb),
                 )
                 .child(
                     div()
-                        .h(px(14.))
-                        .w(px(240.))
-                        .rounded(px(7.))
-                        .bg(theme.card_hover),
-                )
-                .child(div().h(px(12.)).w(px(150.)).rounded(px(6.)).bg(theme.card)),
+                        .flex()
+                        .gap(px(SP_MD))
+                        .child(div().w(px(36.)).h(px(36.)).rounded(px(999.)).bg(theme.card))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(SP_SM))
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .h(px(14.))
+                                        .w(px(236.))
+                                        .rounded(px(4.))
+                                        .bg(theme.card_hover),
+                                )
+                                .child(div().h(px(12.)).w(px(150.)).rounded(px(4.)).bg(theme.card)),
+                        ),
+                ),
         );
     }
     cards.into_any_element()

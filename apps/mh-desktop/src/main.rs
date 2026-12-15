@@ -1,6 +1,5 @@
 //! MediaHub desktop: thin GPUI composition root over the
-//! standalone engines. Phase 8 wires the full application
-//! shell; Phases 9-11 fill in each stage view.
+//! standalone engines with custom frameless Windows titlebar.
 
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
@@ -17,7 +16,9 @@ mod ui;
 
 use bridge::TokioBridge;
 use engines::Engines;
-use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+};
 use state::UiState;
 use strings::{Language, Strings};
 use theme::{Theme, ThemeMode};
@@ -44,6 +45,7 @@ fn main() {
             Theme::from_mode(ThemeMode::Light)
         };
         let strings = Strings::for_language(Language::from_code(&bundle.settings.language_code));
+        let app_title = strings.app_name;
         let state = UiState::from_startup(bundle);
         cx.set_global(engines);
         cx.set_global(theme);
@@ -53,10 +55,16 @@ fn main() {
             KeyBinding::new("ctrl-b", ToggleSidebar, None),
             KeyBinding::new("ctrl-j", OpenDownloads, None),
         ]);
-        let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(app_title.into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                window_min_size: Some(size(px(860.), px(560.))),
                 ..Default::default()
             },
             |_, cx| cx.new(|cx| AppShell::new(state, cx)),

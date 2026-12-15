@@ -2,7 +2,7 @@
 //! collections screens render. Pure data plus small helpers; all
 //! fetching and persistence happens through the engines.
 
-#![allow(dead_code)] // Consumed progressively by Phases 9-11 screens.
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -87,7 +87,9 @@ pub struct UiState {
     pub search_filter: SearchFilter,
     pub search_cursor: Option<PageCursor>,
     pub channel_cursor: Option<PageCursor>,
+    pub channel_loading_more: bool,
     pub playlist_cursor: Option<PageCursor>,
+    pub playlist_loading_more: bool,
     pub watch: LoadState<VideoInfo>,
     pub watch_desc_expanded: bool,
     pub probe: LoadState<ProbedMedia>,
@@ -124,7 +126,9 @@ impl UiState {
             search_filter: SearchFilter::All,
             search_cursor: None,
             channel_cursor: None,
+            channel_loading_more: false,
             playlist_cursor: None,
+            playlist_loading_more: false,
             watch: LoadState::Idle,
             watch_desc_expanded: false,
             probe: LoadState::Idle,

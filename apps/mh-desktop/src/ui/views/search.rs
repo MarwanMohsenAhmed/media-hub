@@ -1,15 +1,26 @@
-//! Search results: filter pills, channel/playlist rows, and a
-//! video grid.
+//! Search results: YouTube filter chips, channel/playlist rows,
+//! and a wrapping video grid.
 
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 use mh_youtube::{SearchFilter, SearchItem};
 
 use crate::state::LoadState;
 use crate::strings::Strings;
-use crate::theme::{RADIUS_MD, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, TEXT_SM, TEXT_XL, Theme};
+use crate::theme::{
+    RADIUS_LG, RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, TEXT_SM, TEXT_XL, Theme,
+};
 use crate::ui::components::video_card;
 use crate::ui::shell::AppShell;
 use crate::ui::views::skeleton_grid;
+
+fn join_non_empty(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
 
 pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let theme = *Theme::global(cx);
@@ -26,23 +37,24 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
             let pill_query = query.clone();
             div()
                 .id(("search-filter", index))
+                .flex()
+                .items_center()
+                .h(px(32.))
                 .px(px(SP_MD))
-                .py(px(SP_SM))
-                .rounded(px(999.))
+                .rounded(px(RADIUS_SM))
                 .text_size(px(TEXT_BASE))
+                .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .when(is_active, |el| {
-                    el.bg(theme.primary)
-                        .text_color(theme.on_primary)
+                    el.bg(theme.chip_active_bg)
+                        .text_color(theme.chip_active_text)
                         .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(!is_active, |el| {
                     el.bg(theme.card)
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_color(theme.text_secondary)
+                        .text_color(theme.text_primary)
+                        .hover(|el| el.bg(theme.card_hover))
                 })
-                .hover(|el| el.opacity(0.9))
                 .on_click(cx.listener(move |shell, _event, _window, cx| {
                     shell.run_search(pill_query.clone(), filter, cx);
                 }))
@@ -59,6 +71,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
             div()
                 .flex()
                 .flex_col()
+                .items_start()
                 .gap(px(SP_MD))
                 .child(
                     div()
@@ -82,6 +95,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                         .text_color(theme.on_primary)
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
+                        .hover(|el| el.bg(theme.primary_hover))
                         .on_click(cx.listener(move |shell, _event, _window, cx| {
                             shell.run_search(retry_query.clone(), active_filter, cx);
                         }))
@@ -91,7 +105,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
         }
         LoadState::Ready(page) if page.items.is_empty() => div()
             .text_size(px(TEXT_LG))
-            .text_color(theme.text_muted)
+            .text_color(theme.text_secondary)
             .child(strings.no_results)
             .into_any_element(),
         LoadState::Ready(page) => {
@@ -111,38 +125,36 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                         ..
                     } => {
                         let channel_id = channel_id.clone();
+                        let sub_text = subscriber_count.as_deref().unwrap_or("");
+                        let detail = join_non_empty(&[sub_text, description]);
                         rows.push(
                             div()
                                 .id(("search-channel", idx))
                                 .flex()
                                 .flex_col()
                                 .gap(px(SP_SM))
-                                .p(px(SP_MD))
-                                .rounded(px(RADIUS_MD))
-                                .bg(theme.card)
+                                .p(px(SP_LG))
+                                .rounded(px(RADIUS_LG))
+                                .bg(theme.elevated)
                                 .border_1()
                                 .border_color(theme.border)
                                 .cursor_pointer()
-                                .hover(|el| el.bg(theme.card_hover))
+                                .hover(|el| el.bg(theme.card))
                                 .on_click(cx.listener(move |shell, _event, _window, cx| {
                                     shell.open_channel(channel_id.clone(), cx);
                                 }))
                                 .child(
                                     div()
                                         .text_size(px(TEXT_LG))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_weight(FontWeight::BOLD)
                                         .text_color(theme.text_primary)
                                         .child(name.clone()),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(TEXT_SM))
-                                        .text_color(theme.text_muted)
-                                        .child(format!(
-                                            "{} · {}",
-                                            subscriber_count.clone().unwrap_or_default(),
-                                            description
-                                        )),
+                                        .text_color(theme.text_secondary)
+                                        .child(detail),
                                 )
                                 .into_any_element(),
                         );
@@ -162,13 +174,13 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(SP_MD))
-                                .p(px(SP_MD))
-                                .rounded(px(RADIUS_MD))
-                                .bg(theme.card)
+                                .p(px(SP_LG))
+                                .rounded(px(RADIUS_LG))
+                                .bg(theme.elevated)
                                 .border_1()
                                 .border_color(theme.border)
                                 .cursor_pointer()
-                                .hover(|el| el.bg(theme.card_hover))
+                                .hover(|el| el.bg(theme.card))
                                 .on_click(cx.listener(move |shell, _event, _window, cx| {
                                     shell.open_playlist(playlist_id.clone(), cx);
                                 }))
@@ -180,14 +192,14 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                         .child(
                                             div()
                                                 .text_size(px(TEXT_LG))
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .font_weight(FontWeight::BOLD)
                                                 .text_color(theme.text_primary)
                                                 .child(title.clone()),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(TEXT_SM))
-                                                .text_color(theme.text_muted)
+                                                .text_color(theme.text_secondary)
                                                 .child(channel_name.clone()),
                                         ),
                                 )
@@ -196,8 +208,8 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                         .px(px(SP_MD))
                                         .py(px(SP_SM))
                                         .rounded(px(999.))
-                                        .bg(theme.badge)
-                                        .text_color(theme.text_secondary)
+                                        .bg(theme.card)
+                                        .text_color(theme.text_primary)
                                         .text_size(px(TEXT_SM))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(
@@ -230,7 +242,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 .text_color(theme.text_primary)
                 .child(strings.results_for(&query)),
         )
-        .child(div().flex().flex_wrap().gap(px(SP_SM)).children(pills))
+        .child(div().flex().flex_wrap().gap(px(SP_MD)).children(pills))
         .child(body)
         .into_any_element()
 }

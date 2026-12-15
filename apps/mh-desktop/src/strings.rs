@@ -3,7 +3,7 @@
 //! so a new language is a new catalog with the same keys —
 //! translation becomes data, not a rewrite.
 
-#![allow(dead_code)] // Catalog grows with Phases 9-11 screens.
+#![allow(dead_code)]
 
 use gpui::{App, Global};
 
@@ -47,7 +47,6 @@ pub struct Strings {
     pub setup_banner: &'static str,
     pub setup_now: &'static str,
     pub refresh_toast: &'static str,
-    pub stage_coming: &'static str,
     pub categories: [&'static str; 7],
     pub download: &'static str,
     pub download_added: &'static str,
@@ -151,7 +150,7 @@ impl Strings {
             app_name: "MediaHub",
             app_tagline: "Watch · Download · Keep",
             omnibar_placeholder: "Search YouTube or paste any link...",
-            omnibar_go: "Go",
+            omnibar_go: "Search",
             refresh: "Refresh",
             menu: "MENU",
             nav_home: "Home",
@@ -162,8 +161,7 @@ impl Strings {
             paste_any_link_hint: "YouTube, TikTok, Instagram and 1,000+ sites. Ctrl+L to jump to the bar.",
             setup_banner: "MediaHub needs yt-dlp and FFmpeg to download. Set them up in one click.",
             setup_now: "Set up now",
-            refresh_toast: "Refresh arrives with the Home feed.",
-            stage_coming: "Real content lands here in Phases 9-11, on this design language.",
+            refresh_toast: "Refreshed.",
             download: "Download",
             download_added: "Added to downloads.",
             download_failed: "Could not start the download.",
@@ -278,7 +276,6 @@ impl Strings {
             setup_banner: "يحتاج MediaHub إلى yt-dlp وFFmpeg للتحميل. ثبّتهما بضغطة واحدة.",
             setup_now: "ثبّت الآن",
             refresh_toast: "تم التحديث.",
-            stage_coming: "المحتوى الحقيقي يصل هنا قريبًا.",
             download: "تحميل",
             download_added: "أُضيف إلى التحميلات.",
             download_failed: "تعذر بدء التحميل.",
@@ -394,7 +391,6 @@ impl Strings {
             self.setup_banner,
             self.setup_now,
             self.refresh_toast,
-            self.stage_coming,
             self.download,
             self.download_added,
             self.download_failed,
@@ -538,33 +534,6 @@ impl Strings {
             format!("{count} videos")
         }
     }
-    pub fn stage_home(&self) -> String {
-        "Home feed arrives in Phase 9.".to_string()
-    }
-    pub fn stage_search(&self, query: &str) -> String {
-        format!("Search results for “{query}” arrive in Phase 9.")
-    }
-    pub fn stage_watch(&self, video_id: &str) -> String {
-        format!("Watch {video_id} arrives in Phase 10.")
-    }
-    pub fn stage_external(&self, url: &str) -> String {
-        format!("Download options for {url} arrive in Phase 10.")
-    }
-    pub fn stage_channel(&self, channel_ref: &str) -> String {
-        format!("Channel {channel_ref} arrives in Phase 10.")
-    }
-    pub fn stage_playlist(&self, playlist_id: &str) -> String {
-        format!("Playlist {playlist_id} arrives in Phase 10.")
-    }
-    pub fn stage_downloads(&self) -> String {
-        "Downloads arrive in Phase 11.".to_string()
-    }
-    pub fn stage_library(&self) -> String {
-        "Library arrives in Phase 11.".to_string()
-    }
-    pub fn stage_settings(&self) -> String {
-        "Settings arrive in Phase 11.".to_string()
-    }
 }
 
 #[cfg(test)]
@@ -576,7 +545,7 @@ mod tests {
         let strings = Strings::en();
         assert!(!strings.app_name.is_empty());
         assert_eq!(strings.categories.len(), 7);
-        assert!(strings.stage_search("rust").contains("rust"));
+        assert!(strings.results_for("rust").contains("rust"));
         assert_eq!(Language::from_code("ar"), Language::Ar);
         for catalog in [Strings::en(), Strings::ar()] {
             assert!(

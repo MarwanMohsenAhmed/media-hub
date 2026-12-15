@@ -1,11 +1,12 @@
-//! Home feed: category pills over a wrapping video grid.
+//! Home feed: YouTube 32px category chips over a wrapping
+//! 312px video grid.
 
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 use mh_youtube::FeedCategory;
 
 use crate::state::LoadState;
 use crate::strings::Strings;
-use crate::theme::{SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, Theme};
+use crate::theme::{RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, Theme};
 use crate::ui::components::video_card;
 use crate::ui::shell::AppShell;
 use crate::ui::views::skeleton_grid;
@@ -23,23 +24,24 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
             let is_active = category == active;
             div()
                 .id(("feed-category", index))
+                .flex()
+                .items_center()
+                .h(px(32.))
                 .px(px(SP_MD))
-                .py(px(SP_SM))
-                .rounded(px(999.))
+                .rounded(px(RADIUS_SM))
                 .text_size(px(TEXT_BASE))
+                .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .when(is_active, |el| {
-                    el.bg(theme.primary)
-                        .text_color(theme.on_primary)
+                    el.bg(theme.chip_active_bg)
+                        .text_color(theme.chip_active_text)
                         .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(!is_active, |el| {
                     el.bg(theme.card)
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_color(theme.text_secondary)
+                        .text_color(theme.text_primary)
+                        .hover(|el| el.bg(theme.card_hover))
                 })
-                .hover(|el| el.opacity(0.9))
                 .on_click(cx.listener(move |shell, _event, _window, cx| {
                     shell.load_feed(category, false, cx);
                 }))
@@ -55,6 +57,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
             div()
                 .flex()
                 .flex_col()
+                .items_start()
                 .gap(px(SP_MD))
                 .child(
                     div()
@@ -78,6 +81,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                         .text_color(theme.on_primary)
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
+                        .hover(|el| el.bg(theme.primary_hover))
                         .on_click(cx.listener(move |shell, _event, _window, cx| {
                             shell.load_feed(active, true, cx);
                         }))
@@ -100,15 +104,14 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
             if shell.state.feed_cursor.is_some() {
                 let loading_more = shell.state.feed_loading_more;
                 column = column.child(
-                    div().flex().justify_center().child(
+                    div().flex().justify_center().py(px(SP_SM)).child(
                         div()
                             .id("feed-load-more")
-                            .px(px(SP_LG))
-                            .py(px(SP_MD))
+                            .px(px(20.))
+                            .py(px(10.))
                             .rounded(px(999.))
                             .bg(theme.card)
-                            .border_1()
-                            .border_color(theme.border)
+                            .text_size(px(TEXT_BASE))
                             .text_color(theme.text_primary)
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
@@ -131,8 +134,8 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     div()
         .flex()
         .flex_col()
-        .gap(px(SP_LG))
-        .child(div().flex().flex_wrap().gap(px(SP_SM)).children(pills))
+        .gap(px(20.))
+        .child(div().flex().flex_wrap().gap(px(SP_MD)).children(pills))
         .child(body)
         .into_any_element()
 }

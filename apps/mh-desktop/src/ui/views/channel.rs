@@ -1,12 +1,14 @@
-//! Channel page: header card with subscribe toggle over a
-//! wrapping grid of the channel's videos.
+//! Channel page: YouTube-style header with avatar, bold title,
+//! high-contrast Subscribe toggle, video grid, and Load More.
 
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, ObjectFit, div, img, prelude::*, px};
 
 use crate::state::LoadState;
 use crate::strings::Strings;
-use crate::theme::{RADIUS_MD, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, TEXT_SM, TEXT_XL, Theme};
+use crate::theme::{RADIUS_LG, SP_LG, SP_MD, SP_SM, TEXT_2XL, TEXT_BASE, TEXT_LG, TEXT_SM, Theme};
+use crate::thumb_cache::ThumbState;
 use crate::ui::components::video_card;
+use crate::ui::icons::{Icon, icon};
 use crate::ui::shell::AppShell;
 use crate::ui::views::skeleton_grid;
 
@@ -42,70 +44,129 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
             let channel_id = info.channel_id.clone();
             let name = info.name.clone();
             let avatar_url = info.avatar_url.clone();
+
+            let avatar: AnyElement = if info.avatar_url.trim().is_empty() {
+                div()
+                    .w(px(80.))
+                    .h(px(80.))
+                    .flex_none()
+                    .rounded(px(999.))
+                    .bg(theme.card)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::Play, 28., theme.text_muted))
+                    .into_any_element()
+            } else {
+                match shell
+                    .thumbs
+                    .update(cx, |cache, cx| cache.get_or_request(&info.avatar_url, cx))
+                {
+                    ThumbState::Ready(path) => img(path)
+                        .w(px(80.))
+                        .h(px(80.))
+                        .flex_none()
+                        .rounded(px(999.))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
+                    _ => div()
+                        .w(px(80.))
+                        .h(px(80.))
+                        .flex_none()
+                        .rounded(px(999.))
+                        .bg(theme.thumb)
+                        .into_any_element(),
+                }
+            };
+
             let cards: Vec<AnyElement> = info
                 .videos
                 .iter()
                 .enumerate()
                 .map(|(idx, card)| video_card::render(shell, card, idx, cx).into_any_element())
                 .collect();
-            div()
+
+            let mut column = div()
                 .flex()
                 .flex_col()
-                .gap(px(SP_LG))
+                .gap(px(20.))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(SP_LG))
-                        .p(px(SP_LG))
-                        .rounded(px(RADIUS_MD))
-                        .bg(theme.card)
+                        .p(px(20.))
+                        .rounded(px(RADIUS_LG))
+                        .bg(theme.elevated)
                         .border_1()
                         .border_color(theme.border)
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(px(SP_SM))
+                                .items_center()
+                                .gap(px(20.))
+                                .flex_1()
+                                .child(avatar)
                                 .child(
                                     div()
-                                        .text_size(px(TEXT_XL))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme.text_primary)
-                                        .child(info.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(TEXT_SM))
-                                        .text_color(theme.text_muted)
-                                        .child(info.subscriber_count.clone().unwrap_or_default()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(TEXT_BASE))
-                                        .text_color(theme.text_secondary)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(SP_SM))
+                                        .flex_1()
                                         .child(
-                                            info.description.chars().take(220).collect::<String>(),
-                                        ),
+                                            div()
+                                                .text_size(px(TEXT_2XL))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme.text_primary)
+                                                .child(info.name.clone()),
+                                        )
+                                        .when_some(info.subscriber_count.clone(), |el, subs| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(TEXT_SM))
+                                                    .text_color(theme.text_secondary)
+                                                    .child(subs),
+                                            )
+                                        })
+                                        .when(!info.description.trim().is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(TEXT_BASE))
+                                                    .text_color(theme.text_secondary)
+                                                    .child(
+                                                        info.description
+                                                            .chars()
+                                                            .take(220)
+                                                            .collect::<String>(),
+                                                    ),
+                                            )
+                                        }),
                                 ),
                         )
                         .child(
                             div()
                                 .id("channel-subscribe")
-                                .px(px(SP_LG))
-                                .py(px(SP_MD))
+                                .flex()
+                                .items_center()
+                                .gap(px(SP_SM))
+                                .flex_none()
+                                .px(px(20.))
+                                .py(px(10.))
                                 .rounded(px(999.))
                                 .cursor_pointer()
                                 .text_size(px(TEXT_BASE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .when(subscribed, |el| {
-                                    el.bg(theme.badge).text_color(theme.text_secondary)
+                                    el.bg(theme.card)
+                                        .text_color(theme.text_primary)
+                                        .hover(|el| el.bg(theme.card_hover))
                                 })
                                 .when(!subscribed, |el| {
-                                    el.bg(theme.primary).text_color(theme.on_primary)
+                                    el.bg(theme.chip_active_bg)
+                                        .text_color(theme.chip_active_text)
+                                        .hover(|el| el.opacity(0.9))
                                 })
-                                .hover(|el| el.opacity(0.9))
                                 .on_click(cx.listener(move |shell, _event, _window, cx| {
                                     shell.toggle_subscription(
                                         channel_id.clone(),
@@ -114,6 +175,9 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                         cx,
                                     );
                                 }))
+                                .when(subscribed, |el| {
+                                    el.child(icon(Icon::Check, 15., theme.text_primary))
+                                })
                                 .child(if subscribed {
                                     strings.subscribed
                                 } else {
@@ -121,8 +185,35 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                 }),
                         ),
                 )
-                .child(div().flex().flex_wrap().gap(px(SP_LG)).children(cards))
-                .into_any_element()
+                .child(div().flex().flex_wrap().gap(px(SP_LG)).children(cards));
+
+            if shell.state.channel_cursor.is_some() {
+                let loading_more = shell.state.channel_loading_more;
+                column = column.child(
+                    div().flex().justify_center().py(px(SP_SM)).child(
+                        div()
+                            .id("channel-load-more")
+                            .px(px(20.))
+                            .py(px(10.))
+                            .rounded(px(999.))
+                            .bg(theme.card)
+                            .text_size(px(TEXT_BASE))
+                            .text_color(theme.text_primary)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(|el| el.bg(theme.card_hover))
+                            .on_click(cx.listener(|shell, _event, _window, cx| {
+                                shell.load_more_channel(cx);
+                            }))
+                            .child(if loading_more {
+                                strings.loading_more
+                            } else {
+                                strings.load_more
+                            }),
+                    ),
+                );
+            }
+            column.into_any_element()
         }
     }
 }

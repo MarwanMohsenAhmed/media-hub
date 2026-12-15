@@ -1,16 +1,27 @@
-//! Reusable 280px video card: 16:9 thumbnail with duration
-//! badge, two-line title, channel, views/date, and one-click
-//! download. Used by Home, Search, Channel, and Playlist.
+//! Reusable YouTube-proportioned video card (312px wide):
+//! 16:9 12px-rounded thumbnail with duration badge, channel
+//! monogram avatar, 2-line 15px title, channel name, views/date,
+//! and compact 1-click download pill.
 
 use gpui::{Context, FontWeight, ObjectFit, div, img, prelude::*, px};
 use mh_downloader::types::QualityPreset;
 use mh_youtube::VideoCard;
 
 use crate::strings::Strings;
-use crate::theme::{RADIUS_MD, RADIUS_SM, SP_MD, SP_SM, TEXT_BASE, TEXT_SM, TEXT_XS, Theme};
+use crate::theme::{
+    RADIUS_LG, RADIUS_XS, SP_MD, SP_SM, SP_XS, TEXT_2XS, TEXT_MD, TEXT_SM, TEXT_XS, Theme,
+};
 use crate::thumb_cache::ThumbState;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::shell::AppShell;
+
+fn channel_initial(name: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|ch| ch.to_uppercase().collect())
+        .unwrap_or_else(|| "?".to_string())
+}
 
 pub fn render(
     shell: &mut AppShell,
@@ -25,16 +36,18 @@ pub fn render(
     });
     let video_id = card.id.clone();
     let title_video_id = card.id.clone();
+    let avatar_channel_id = card.channel_id.clone();
     let channel_id = card.channel_id.clone();
     let download_card = card.clone();
     let preset = QualityPreset::from_key(&shell.state.settings.default_preset);
+    let duration_label = mh_youtube::format_duration(card.duration_secs);
 
     let thumbnail = div()
         .id(("video-thumb", idx))
         .relative()
-        .w(px(280.))
-        .h(px(158.))
-        .rounded(px(RADIUS_MD))
+        .w(px(312.))
+        .h(px(176.))
+        .rounded(px(RADIUS_LG))
         .overflow_hidden()
         .bg(theme.thumb)
         .cursor_pointer()
@@ -52,23 +65,48 @@ pub fn render(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(Icon::Play, 36., theme.text_muted))
+                .child(icon(Icon::Play, 34., theme.text_muted))
                 .into_any_element(),
         })
-        .child(
-            div()
-                .absolute()
-                .bottom(px(SP_SM))
-                .right(px(SP_SM))
-                .px(px(SP_SM))
-                .py(px(2.))
-                .rounded(px(RADIUS_SM))
-                .bg(theme.background.alpha(0.85))
-                .text_color(theme.text_primary)
-                .text_size(px(TEXT_XS))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(mh_youtube::format_duration(card.duration_secs)),
-        );
+        .when(!duration_label.trim().is_empty(), |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .bottom(px(SP_SM))
+                    .right(px(SP_SM))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(RADIUS_XS))
+                    .bg(theme.background.alpha(0.84))
+                    .text_color(theme.text_primary)
+                    .text_size(px(TEXT_2XS))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(duration_label),
+            )
+        });
+
+    let mut avatar = div()
+        .id(("video-avatar", idx))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .w(px(36.))
+        .h(px(36.))
+        .rounded(px(999.))
+        .bg(theme.card)
+        .text_size(px(TEXT_SM))
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme.text_primary)
+        .child(channel_initial(&card.channel_name));
+    if !avatar_channel_id.is_empty() {
+        avatar = avatar
+            .cursor_pointer()
+            .hover(|el| el.bg(theme.card_hover))
+            .on_click(cx.listener(move |shell, _event, _window, cx| {
+                shell.open_channel(avatar_channel_id.clone(), cx);
+            }));
+    }
 
     let mut channel = div()
         .id(("video-channel", idx))
@@ -78,76 +116,96 @@ pub fn render(
     if !channel_id.is_empty() {
         channel = channel
             .cursor_pointer()
-            .hover(|el| el.text_color(theme.primary))
+            .hover(|el| el.text_color(theme.text_primary))
             .on_click(cx.listener(move |shell, _event, _window, cx| {
                 shell.open_channel(channel_id.clone(), cx);
             }));
     }
 
+    let meta_text = match (
+        card.views_text.trim().is_empty(),
+        card.published_text.trim().is_empty(),
+    ) {
+        (true, true) => String::new(),
+        (false, true) => card.views_text.clone(),
+        (true, false) => card.published_text.clone(),
+        (false, false) => format!("{} \u{b7} {}", card.views_text, card.published_text),
+    };
+
     div()
         .flex()
         .flex_col()
-        .gap(px(SP_SM))
-        .w(px(280.))
+        .gap(px(SP_MD))
+        .w(px(312.))
+        .pb(px(SP_SM))
         .child(thumbnail)
         .child(
-            div()
-                .id(("video-title", idx))
-                .h(px(40.))
-                .overflow_hidden()
-                .text_size(px(TEXT_BASE))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
-                .cursor_pointer()
-                .hover(|el| el.text_color(theme.primary))
-                .on_click(cx.listener(move |shell, _event, _window, cx| {
-                    shell.open_watch(title_video_id.clone(), cx);
-                }))
-                .child(card.title.clone()),
-        )
-        .child(channel)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(SP_MD))
-                .child(
-                    div()
-                        .text_size(px(TEXT_SM))
-                        .text_color(theme.text_muted)
-                        .child(
-                            match (card.views_text.is_empty(), card.published_text.is_empty()) {
-                                (true, true) => String::new(),
-                                (false, true) => card.views_text.clone(),
-                                (true, false) => card.published_text.clone(),
-                                (false, false) => {
-                                    format!("{} \u{b7} {}", card.views_text, card.published_text)
-                                }
-                            },
-                        ),
-                )
-                .child(
-                    div()
-                        .id(("video-download", idx))
-                        .flex()
-                        .items_center()
-                        .gap(px(SP_SM))
-                        .px(px(SP_MD))
-                        .py(px(SP_SM))
-                        .rounded(px(999.))
-                        .bg(theme.primary)
-                        .text_color(theme.on_primary)
-                        .text_size(px(TEXT_SM))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .hover(|el| el.bg(theme.primary_hover))
-                        .active(|el| el.opacity(0.85))
-                        .on_click(cx.listener(move |shell, _event, _window, cx| {
-                            shell.start_quick_download(&download_card, preset.clone(), cx);
-                        }))
-                        .child(icon(Icon::Download, 14., theme.on_primary))
-                        .child(strings.download),
-                ),
+            div().flex().gap(px(SP_MD)).child(avatar).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SP_XS))
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(("video-title", idx))
+                            .h(px(42.))
+                            .overflow_hidden()
+                            .line_height(px(21.))
+                            .text_size(px(TEXT_MD))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .hover(|el| el.text_color(theme.primary))
+                            .on_click(cx.listener(move |shell, _event, _window, cx| {
+                                shell.open_watch(title_video_id.clone(), cx);
+                            }))
+                            .child(card.title.clone()),
+                    )
+                    .child(channel)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SP_SM))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .text_size(px(TEXT_XS))
+                                    .text_color(theme.text_secondary)
+                                    .child(meta_text),
+                            )
+                            .child(
+                                div()
+                                    .id(("video-download", idx))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SP_XS))
+                                    .flex_none()
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .rounded(px(999.))
+                                    .bg(theme.primary)
+                                    .text_color(theme.on_primary)
+                                    .text_size(px(TEXT_XS))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .hover(|el| el.bg(theme.primary_hover))
+                                    .active(|el| el.opacity(0.85))
+                                    .on_click(cx.listener(move |shell, _event, _window, cx| {
+                                        shell.start_quick_download(
+                                            &download_card,
+                                            preset.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon(Icon::Download, 13., theme.on_primary))
+                                    .child(strings.download),
+                            ),
+                    ),
+            ),
         )
 }
