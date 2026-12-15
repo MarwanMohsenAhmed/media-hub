@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use crate::{ToolInfo, ToolKind};
+use crate::{ToolInfo, ToolKind, ToolStatus};
 
 /// Find a tool's executable, in strict priority order: managed
 /// `bin_dir`, then system `PATH`, then common user-local directories
@@ -76,21 +76,22 @@ pub async fn inspect_tool(bin_dir: &Path, kind: ToolKind) -> ToolInfo {
     let is_managed = path
         .as_ref()
         .is_some_and(|found| found.starts_with(bin_dir));
-    let version = match &path {
+    let (version, status) = match &path {
         Some(found) => probe_version(found, kind).await,
-        None => None,
+        None => (None, ToolStatus::Missing),
     };
     ToolInfo {
         kind,
         path,
         version,
         is_managed,
+        status,
     }
 }
 
 /// Ask a tool for its version, with a hard timeout so a hung binary
 /// can never stall inspection.
-async fn probe_version(path: &Path, kind: ToolKind) -> Option<String> {
+async fn probe_version(path: &Path, kind: ToolKind) -> (Option<String>, ToolStatus) {
     let arg = match kind {
         ToolKind::Ffmpeg => "-version",
         ToolKind::YtDlp | ToolKind::Deno => "--version",
@@ -105,23 +106,29 @@ async fn probe_version(path: &Path, kind: ToolKind) -> Option<String> {
     // Windows) must not mark a present tool missing: on timeout
     // only, retry once with a generous budget. A real failure
     // (non-zero exit, spawn error) is not retried.
-    let output = match timeout(Duration::from_secs(4), cmd.output()).await {
-        Ok(result) => result.ok()?,
+    let output = match timeout(Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) => return (None, ToolStatus::Broken),
         Err(_elapsed) => {
+            // Cold cache / Defender scan: retry once, longer.
             let mut retry = Command::new(path);
             retry.arg(arg);
             #[cfg(target_os = "windows")]
             retry.creation_flags(0x0800_0000);
-            timeout(Duration::from_secs(15), retry.output())
-                .await
-                .ok()?
-                .ok()?
+            match timeout(Duration::from_secs(20), retry.output()).await {
+                Ok(Ok(output)) => output,
+                Ok(Err(_)) => return (None, ToolStatus::Broken),
+                Err(_) => return (None, ToolStatus::TimedOut),
+            }
         }
     };
     if !output.status.success() {
-        return None;
+        return (None, ToolStatus::Broken);
     }
-    parse_version(kind, &String::from_utf8_lossy(&output.stdout))
+    match parse_version(kind, &String::from_utf8_lossy(&output.stdout)) {
+        Some(version) => (Some(version), ToolStatus::Ready),
+        None => (None, ToolStatus::Broken),
+    }
 }
 
 /// Extract a clean, short version from the first line of `--version`

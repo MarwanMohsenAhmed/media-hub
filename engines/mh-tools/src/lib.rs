@@ -74,6 +74,17 @@ impl ToolKind {
     }
 }
 
+/// Health of one tool, distinguishing a slow start from a
+/// genuinely missing or broken binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ToolStatus {
+    Ready,
+    #[default]
+    Missing,
+    Broken,
+    TimedOut,
+}
+
 /// What is known about one tool on this machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolInfo {
@@ -83,6 +94,8 @@ pub struct ToolInfo {
     /// True when the copy in use is the one MediaHub manages in its
     /// own bin directory, rather than one the user already had.
     pub is_managed: bool,
+    #[serde(default)]
+    pub status: ToolStatus,
 }
 
 impl ToolInfo {
@@ -104,15 +117,24 @@ pub struct ToolchainSnapshot {
 
 impl ToolchainSnapshot {
     pub fn ytdlp_path(&self) -> Option<&Path> {
-        self.ytdlp.as_ref().and_then(|info| info.path.as_deref())
+        self.ytdlp
+            .as_ref()
+            .filter(|info| info.is_ready())
+            .and_then(|info| info.path.as_deref())
     }
 
     pub fn ffmpeg_path(&self) -> Option<&Path> {
-        self.ffmpeg.as_ref().and_then(|info| info.path.as_deref())
+        self.ffmpeg
+            .as_ref()
+            .filter(|info| info.is_ready())
+            .and_then(|info| info.path.as_deref())
     }
 
     pub fn deno_path(&self) -> Option<&Path> {
-        self.deno.as_ref().and_then(|info| info.path.as_deref())
+        self.deno
+            .as_ref()
+            .filter(|info| info.is_ready())
+            .and_then(|info| info.path.as_deref())
     }
 
     /// The essential tools are present. Deno is optional, so it does
@@ -387,6 +409,11 @@ mod tests {
             path: ready.then(|| PathBuf::from(kind.executable_name())),
             version: ready.then(|| "1.0.0".to_string()),
             is_managed: ready,
+            status: if ready {
+                ToolStatus::Ready
+            } else {
+                ToolStatus::Missing
+            },
         })
     }
 
@@ -443,7 +470,9 @@ mod tests {
         assert_eq!(manager.find(ToolKind::YtDlp), Some(exe));
 
         let snapshot = manager.inspect_all().await;
-        assert!(snapshot.ytdlp_path().is_some());
+        // The fake binary cannot answer a version probe, so its
+        // path must not leak downstream as ready.
+        assert!(snapshot.ytdlp_path().is_none());
         // The managed copy is the one in use, whatever else the
         // machine happens to have on PATH.
         assert!(snapshot.ytdlp.as_ref().is_some_and(|info| info.is_managed));
@@ -478,6 +507,25 @@ mod tests {
         assert!(!version_is_older("2026.12.12", "2026.12.12"));
         assert!(!version_is_older("2.9.9", "2.9.8"));
         assert!(version_is_older("2.9.9", "2.10.0"));
+    }
+
+    #[test]
+    fn path_helpers_filter_non_ready_tools() {
+        let mut snapshot = ToolchainSnapshot {
+            ytdlp: info(ToolKind::YtDlp, true),
+            ffmpeg: info(ToolKind::Ffmpeg, false),
+            deno: info(ToolKind::Deno, true),
+        };
+        assert!(snapshot.ytdlp_path().is_some());
+        assert!(snapshot.ffmpeg_path().is_none());
+        // Timed out: present on disk but never leaked downstream.
+        if let Some(deno) = &mut snapshot.deno {
+            deno.version = None;
+            deno.status = ToolStatus::TimedOut;
+        }
+        assert!(snapshot.deno_path().is_none());
+        assert_ne!(ToolStatus::TimedOut, ToolStatus::Missing);
+        assert_ne!(ToolStatus::TimedOut, ToolStatus::Broken);
     }
 
     #[test]
