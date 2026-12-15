@@ -12,7 +12,6 @@ use crate::thumb_cache::ThumbState;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::shell::AppShell;
 
-#[allow(dead_code)] // First rendered by Home/Search views in Task 9.2.
 pub fn render(
     shell: &mut AppShell,
     card: &VideoCard,

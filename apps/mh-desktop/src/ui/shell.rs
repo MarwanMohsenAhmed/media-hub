@@ -27,7 +27,6 @@ pub struct AppShell {
     pub state: UiState,
     pub focus_handle: FocusHandle,
     pub omnibar: Entity<TextInput>,
-    #[allow(dead_code)] // Read by video cards from Task 9.2.
     pub thumbs: ThumbCacheEntity,
     active_fetch: Option<tokio::task::AbortHandle>,
 }
@@ -157,7 +156,6 @@ impl AppShell {
         cx.notify();
     }
 
-    #[allow(dead_code)] // Wired to views in Tasks 9.2+.
     pub fn load_more_feed(&mut self, cx: &mut Context<Self>) {
         if self.state.feed_loading_more {
             return;
@@ -291,7 +289,6 @@ impl AppShell {
         self.navigate(Route::Watch { video_id }, cx);
     }
 
-    #[allow(dead_code)] // Wired to views in Tasks 9.2+.
     pub fn start_quick_download(
         &mut self,
         card: &VideoCard,
@@ -311,7 +308,6 @@ impl AppShell {
         );
     }
 
-    #[allow(dead_code)] // Wired to views in Tasks 9.2+.
     pub fn enqueue_download(&mut self, req: DownloadRequest, cx: &mut Context<Self>) {
         let downloader = Engines::global(cx).downloader.clone();
         TokioBridge::spawn_for_entity(
@@ -337,7 +333,6 @@ impl AppShell {
         );
     }
 
-    #[allow(dead_code)] // Wired to views in Tasks 9.2+.
     pub fn toggle_subscription(
         &mut self,
         channel_id: String,
@@ -400,72 +395,14 @@ impl AppShell {
         .detach();
     }
 
-    fn render_stage(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let strings = *Strings::global(cx);
-        let categories = strings.categories;
-        let mut chips = div().flex().flex_wrap().gap(px(SP_SM));
-        for (index, label) in categories.iter().enumerate() {
-            chips = chips.child(
-                div()
-                    .px(px(SP_MD))
-                    .py(px(SP_SM))
-                    .rounded(px(999.))
-                    .text_size(px(TEXT_BASE))
-                    .when(index == 0, |el| {
-                        el.bg(crate::ui::components::topbar::brand_gradient(theme))
-                            .text_color(theme.on_primary)
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                    })
-                    .when(index != 0, |el| {
-                        el.bg(theme.card)
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_color(theme.text_secondary)
-                    })
-                    .child(*label),
-            );
-        }
-        let mut cards = div().flex().flex_wrap().gap(px(SP_LG));
-        for _ in 0..6 {
-            cards = cards.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SP_SM))
-                    .w(px(300.))
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(169.))
-                            .rounded(px(crate::theme::RADIUS_MD))
-                            .bg(theme.thumb)
-                            .border_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(crate::ui::icons::icon(
-                                crate::ui::icons::Icon::Play,
-                                36.,
-                                theme.text_muted,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .h(px(14.))
-                            .w(px(260.))
-                            .rounded(px(7.))
-                            .bg(theme.card_hover),
-                    )
-                    .child(div().h(px(12.)).w(px(160.)).rounded(px(6.)).bg(theme.card)),
-            );
-        }
-        let _ = cx;
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(SP_LG))
-            .child(
+    fn render_stage(&mut self, theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        match self.state.route {
+            Route::Home => crate::ui::views::home::render(self, cx),
+            Route::Search { .. } => crate::ui::views::search::render(self, cx),
+            Route::Channel { .. } => crate::ui::views::channel::render(self, cx),
+            Route::Playlist { .. } => crate::ui::views::playlist::render(self, cx),
+            _ => {
+                let strings = *Strings::global(cx);
                 div()
                     .flex()
                     .flex_col()
@@ -481,10 +418,10 @@ impl AppShell {
                             .text_size(px(TEXT_LG))
                             .text_color(theme.text_muted)
                             .child(strings.stage_coming),
-                    ),
-            )
-            .child(chips)
-            .child(cards)
+                    )
+                    .into_any_element()
+            }
+        }
     }
 
     fn stage_label(&self, strings: &Strings) -> String {

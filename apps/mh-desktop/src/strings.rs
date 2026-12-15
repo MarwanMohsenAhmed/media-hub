@@ -46,6 +46,14 @@ pub struct Strings {
     pub download_added: &'static str,
     pub download_failed: &'static str,
     pub load_failed: &'static str,
+    pub retry: &'static str,
+    pub load_more: &'static str,
+    pub loading_more: &'static str,
+    pub subscribe: &'static str,
+    pub subscribed: &'static str,
+    pub download_all: &'static str,
+    pub no_results: &'static str,
+    pub search_filters: [&'static str; 4],
 }
 
 impl Global for Strings {}
@@ -79,6 +87,14 @@ impl Strings {
             download_added: "Added to downloads.",
             download_failed: "Could not start the download.",
             load_failed: "Could not load. Check your connection and refresh.",
+            retry: "Retry",
+            load_more: "Load More Videos",
+            loading_more: "Loading more...",
+            subscribe: "Subscribe",
+            subscribed: "Subscribed",
+            download_all: "Download All",
+            no_results: "No results. Try a different search.",
+            search_filters: ["All", "Videos", "Channels", "Playlists"],
             categories: [
                 "Trending",
                 "Music",
@@ -97,6 +113,12 @@ impl Strings {
 
     // Templates with values stay in the catalog too, so word
     // order can change per language.
+    pub fn results_for(&self, query: &str) -> String {
+        format!("Results for \u{201c}{query}\u{201d}")
+    }
+    pub fn videos_count(&self, count: usize) -> String {
+        format!("{count} videos")
+    }
     pub fn stage_home(&self) -> String {
         "Home feed arrives in Phase 9.".to_string()
     }
