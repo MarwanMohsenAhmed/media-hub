@@ -100,10 +100,14 @@ fn telemetry(job: &DownloadJob, strings: Strings) -> String {
             job.eta_secs.unwrap_or(0),
         ),
         JobStatus::Merging => strings.merging_message.to_string(),
-        JobStatus::Failed => job
-            .error
-            .clone()
-            .unwrap_or_else(|| strings.status_failed.to_string()),
+        JobStatus::Failed => match job.error.as_deref() {
+            Some(error) if error.contains("not enough disk space") => {
+                strings.error_disk_space.to_string()
+            }
+            Some(error) if error.contains("stalled") => strings.error_stalled.to_string(),
+            Some(error) => error.to_string(),
+            None => strings.status_failed.to_string(),
+        },
         _ => status_label(job.status, strings).to_string(),
     }
 }
