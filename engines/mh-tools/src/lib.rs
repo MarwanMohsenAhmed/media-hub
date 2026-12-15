@@ -242,6 +242,17 @@ impl ToolManager {
         progress: Option<Sender<InstallProgress>>,
         approved: bool,
     ) -> Result<EnsureOutcome, ToolError> {
+        let emit = |fraction: f32, message: &str, done: bool| {
+            if let Some(tx) = &progress {
+                let _ = tx.try_send(InstallProgress {
+                    tool: kind,
+                    fraction,
+                    message: message.to_string(),
+                    done,
+                });
+            }
+        };
+        emit(0.08, "Inspecting installed tool...", false);
         let current = detect::inspect_tool(&self.bin_dir, kind).await;
         // yt-dlp is critical (site extractors break weekly) and
         // updates freely; FFmpeg and Deno change slowly, so any
@@ -249,29 +260,37 @@ impl ToolManager {
         let may_download = approved;
         if !current.is_ready() {
             if !may_download {
+                emit(1.0, "Confirmation required", true);
                 return Ok(EnsureOutcome::NeedsApproval(current));
             }
             let info = self.install_or_update(kind, progress).await?;
             return Ok(EnsureOutcome::Installed(info));
         }
+        emit(0.25, "Checking latest release...", false);
         let Some(latest) = latest_version(kind).await else {
+            emit(1.0, "Up to date", true);
             return Ok(EnsureOutcome::AlreadyReady(current));
         };
         let installed = current.version.clone().unwrap_or_default();
         if !version_is_older(&installed, &latest) {
+            emit(1.0, "Already up to date", true);
             return Ok(EnsureOutcome::AlreadyReady(current));
         }
         if !may_download {
+            emit(1.0, "Confirmation required", true);
             return Ok(EnsureOutcome::NeedsApproval(current));
         }
         // Outdated: patch the managed copy in place when possible.
         if current.is_managed
             && let Some(path) = &current.path
-            && self_update(kind, path).await
         {
-            let info = detect::inspect_tool(&self.bin_dir, kind).await;
-            if info.is_ready() {
-                return Ok(EnsureOutcome::Updated(info));
+            emit(0.55, "Updating in place...", false);
+            if self_update(kind, path).await {
+                let info = detect::inspect_tool(&self.bin_dir, kind).await;
+                if info.is_ready() {
+                    emit(1.0, "Updated", true);
+                    return Ok(EnsureOutcome::Updated(info));
+                }
             }
         }
         let info = self.install_or_update(kind, progress).await?;

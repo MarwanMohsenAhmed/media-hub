@@ -1,7 +1,8 @@
 //! Watch view (authentic YouTube 2-column layout: large 16:9 hero,
-//! channel + subscribe action bar, 1-click download presets,
-//! exact-format probe, rounded description box, and right-rail
-//! Up Next related videos) + universal External URL view.
+//! channel + subscribe action bar, 1-click iOS-tactile download presets,
+//! exact-format probe, rounded description box, and right-rail Up Next
+//! related videos) + universal External URL view, each with its own
+//! dedicated pulsing skeleton.
 
 use gpui::{AnyElement, Context, FontWeight, ObjectFit, div, img, prelude::*, px};
 use mh_downloader::types::{DownloadRequest, QualityPreset};
@@ -14,9 +15,10 @@ use crate::theme::{
     TEXT_LG, TEXT_SM, TEXT_XL, TEXT_XS, Theme,
 };
 use crate::thumb_cache::ThumbState;
+use crate::ui::components::ios_button::ios_pill;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::shell::{AppShell, open_external_in_os};
-use crate::ui::views::skeleton_grid;
+use crate::ui::views::{skeleton_external, skeleton_watch};
 
 fn join_non_empty(parts: Vec<String>) -> String {
     parts
@@ -35,40 +37,6 @@ fn channel_initial(name: &str) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-fn pill(
-    id: impl Into<gpui::ElementId>,
-    label: String,
-    primary: bool,
-    theme: Theme,
-) -> gpui::Stateful<gpui::Div> {
-    let (bg, fg) = if primary {
-        (theme.primary, theme.on_primary)
-    } else {
-        (theme.card, theme.text_primary)
-    };
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(SP_XS))
-        .px(px(SP_MD))
-        .py(px(SP_SM))
-        .rounded(px(999.))
-        .bg(bg)
-        .text_size(px(TEXT_SM))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(fg)
-        .cursor_pointer()
-        .hover(move |style| {
-            style.bg(if primary {
-                theme.primary_hover
-            } else {
-                theme.card_hover
-            })
-        })
-        .child(label)
-}
-
 fn preset_buttons(
     shell: &AppShell,
     theme: Theme,
@@ -83,10 +51,11 @@ fn preset_buttons(
         .map(|(idx, preset)| {
             let preset = preset.clone();
             let make_request = make_request.clone();
-            pill(
+            ios_pill(
                 ("preset", idx),
                 strings.download_preset(&preset.label()),
                 preset == default_preset,
+                false,
                 theme,
             )
             .on_click(cx.listener(move |shell, _, _, cx| {
@@ -111,7 +80,7 @@ fn format_pills(
             .map(|(idx, format)| {
                 let preset = QualityPreset::CustomFormat(format.format_id.clone());
                 let make_request = make_request.clone();
-                pill(("format", idx), format.label.clone(), false, theme)
+                ios_pill(("format", idx), format.label.clone(), false, false, theme)
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.enqueue_download(make_request(preset.clone()), cx);
                     }))
@@ -147,6 +116,7 @@ fn related_row(
         .rounded(px(RADIUS_MD))
         .cursor_pointer()
         .hover(move |el| el.bg(theme.elevated))
+        .active(|el| el.opacity(0.78))
         .on_click(cx.listener(move |shell, _, _, cx| {
             shell.open_watch(video_id.clone(), cx);
         }))
@@ -237,8 +207,11 @@ fn related_row(
                                 .flex_none()
                                 .rounded(px(999.))
                                 .bg(theme.card)
+                                .border_1()
+                                .border_color(theme.border)
                                 .cursor_pointer()
-                                .hover(move |el| el.bg(theme.primary))
+                                .hover(move |el| el.bg(theme.primary).border_color(theme.primary))
+                                .active(|el| el.opacity(0.72))
                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                     cx.stop_propagation();
                                     shell.start_quick_download(&download_card, preset.clone(), cx);
@@ -254,18 +227,7 @@ pub fn render_watch(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElem
     let theme = *Theme::global(cx);
     let strings = *Strings::global(cx);
     match &shell.state.watch {
-        LoadState::Idle | LoadState::Loading => div()
-            .flex()
-            .flex_col()
-            .gap(px(SP_LG))
-            .child(
-                div()
-                    .text_size(px(TEXT_LG))
-                    .text_color(theme.text_secondary)
-                    .child(strings.loading_video),
-            )
-            .child(skeleton_grid(theme))
-            .into_any_element(),
+        LoadState::Idle | LoadState::Loading => skeleton_watch(theme, shell.state.skeleton_pulse),
         LoadState::Error(message) => {
             let message = message.clone();
             let video_id = match &shell.state.route {
@@ -284,11 +246,10 @@ pub fn render_watch(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElem
                         .child(message),
                 )
                 .child(
-                    pill("watch-retry", strings.retry.to_string(), true, theme).on_click(
-                        cx.listener(move |shell, _, _, cx| {
+                    ios_pill("watch-retry", strings.retry.to_string(), true, false, theme)
+                        .on_click(cx.listener(move |shell, _, _, cx| {
                             shell.open_watch(video_id.clone(), cx);
-                        }),
-                    ),
+                        })),
                 )
                 .into_any_element()
         }
@@ -318,6 +279,7 @@ fn render_watch_ready(
         .bg(theme.thumb)
         .cursor_pointer()
         .hover(|el| el.opacity(0.95))
+        .active(|el| el.opacity(0.84))
         .on_click(cx.listener(move |_, _, _, _| {
             open_external_in_os(&hero_watch_url);
         }))
@@ -381,9 +343,10 @@ fn render_watch_ready(
     let formats = format_pills(shell, theme, cx, make_request);
     let probe_url = card.watch_url.clone();
     let probe_section: AnyElement = match &shell.state.probe {
-        LoadState::Idle => pill(
+        LoadState::Idle => ios_pill(
             "inspect-formats",
             strings.inspect_formats.to_string(),
+            false,
             false,
             theme,
         )
@@ -391,11 +354,14 @@ fn render_watch_ready(
             shell.probe_formats_for_url(probe_url.clone(), cx);
         }))
         .into_any_element(),
-        LoadState::Loading => div()
-            .text_size(px(TEXT_SM))
-            .text_color(theme.text_secondary)
-            .child(strings.probing_formats)
-            .into_any_element(),
+        LoadState::Loading => ios_pill(
+            "inspect-formats-busy",
+            strings.probing_formats.to_string(),
+            false,
+            true,
+            theme,
+        )
+        .into_any_element(),
         LoadState::Ready(_) => div()
             .flex()
             .flex_col()
@@ -466,6 +432,7 @@ fn render_watch_ready(
                     .text_color(theme.text_primary)
                     .cursor_pointer()
                     .hover(|el| el.text_color(theme.primary))
+                    .active(|el| el.opacity(0.72))
                     .on_click(cx.listener(|shell, _, _, cx| {
                         shell.state.watch_desc_expanded = !shell.state.watch_desc_expanded;
                         cx.notify();
@@ -547,6 +514,7 @@ fn render_watch_ready(
                                                 .text_color(theme.text_primary)
                                                 .cursor_pointer()
                                                 .hover(|style| style.text_color(theme.primary))
+                                                .active(|style| style.opacity(0.72))
                                                 .on_click(cx.listener(move |shell, _, _, cx| {
                                                     if !channel_ref.is_empty() {
                                                         shell.open_channel(channel_ref.clone(), cx);
@@ -576,19 +544,26 @@ fn render_watch_ready(
                                         .px(px(SP_LG))
                                         .py(px(9.))
                                         .rounded(px(999.))
+                                        .border_1()
                                         .cursor_pointer()
                                         .text_size(px(TEXT_BASE))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .when(subscribed, |el| {
                                             el.bg(theme.card)
+                                                .border_color(theme.border)
                                                 .text_color(theme.text_primary)
-                                                .hover(|el| el.bg(theme.card_hover))
+                                                .hover(move |el| {
+                                                    el.bg(theme.card_hover)
+                                                        .border_color(theme.text_muted)
+                                                })
                                         })
                                         .when(!subscribed, |el| {
                                             el.bg(theme.chip_active_bg)
+                                                .border_color(theme.chip_active_bg)
                                                 .text_color(theme.chip_active_text)
                                                 .hover(|el| el.opacity(0.9))
                                         })
+                                        .active(|el| el.opacity(0.72))
                                         .on_click(cx.listener(move |shell, _, _, cx| {
                                             shell.toggle_subscription(
                                                 sub_channel.clone(),
@@ -617,8 +592,13 @@ fn render_watch_ready(
                                 .py(px(9.))
                                 .rounded(px(999.))
                                 .bg(theme.card)
+                                .border_1()
+                                .border_color(theme.border)
                                 .cursor_pointer()
-                                .hover(move |style| style.bg(theme.card_hover))
+                                .hover(move |style| {
+                                    style.bg(theme.card_hover).border_color(theme.text_muted)
+                                })
+                                .active(|el| el.opacity(0.72))
                                 .on_click(cx.listener(move |_, _, _, _| {
                                     open_external_in_os(&watch_url);
                                 }))
@@ -696,7 +676,7 @@ pub fn render_external(shell: &mut AppShell, url: &str, cx: &mut Context<AppShel
                     .text_color(theme.text_muted)
                     .child(url.to_string()),
             )
-            .child(skeleton_grid(theme))
+            .child(skeleton_external(theme, shell.state.skeleton_pulse))
             .into_any_element(),
         LoadState::Error(message) => {
             let message = message.clone();
@@ -713,10 +693,11 @@ pub fn render_external(shell: &mut AppShell, url: &str, cx: &mut Context<AppShel
                         .child(message),
                 )
                 .child(
-                    pill(
+                    ios_pill(
                         "direct-download",
                         strings.try_direct_download.to_string(),
                         true,
+                        false,
                         theme,
                     )
                     .on_click(cx.listener(move |shell, _, _, cx| {

@@ -1,15 +1,16 @@
-//! Home feed: YouTube 32px category chips over a wrapping
-//! 312px video grid.
+//! Home feed: YouTube 32px iOS-tactile category chips over a
+//! wrapping 312px video grid with a dedicated pulsing skeleton.
 
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use gpui::{AnyElement, Context, div, prelude::*, px};
 use mh_youtube::FeedCategory;
 
 use crate::state::LoadState;
 use crate::strings::Strings;
-use crate::theme::{RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, Theme};
+use crate::theme::{SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, Theme};
+use crate::ui::components::ios_button::{ios_chip, ios_pill};
 use crate::ui::components::video_card;
 use crate::ui::shell::AppShell;
-use crate::ui::views::skeleton_grid;
+use crate::ui::views::skeleton_home;
 
 pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let theme = *Theme::global(cx);
@@ -22,36 +23,21 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
         .map(|(index, category)| {
             let category = *category;
             let is_active = category == active;
-            div()
-                .id(("feed-category", index))
-                .flex()
-                .items_center()
-                .h(px(32.))
-                .px(px(SP_MD))
-                .rounded(px(RADIUS_SM))
-                .text_size(px(TEXT_BASE))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .when(is_active, |el| {
-                    el.bg(theme.chip_active_bg)
-                        .text_color(theme.chip_active_text)
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(!is_active, |el| {
-                    el.bg(theme.card)
-                        .text_color(theme.text_primary)
-                        .hover(|el| el.bg(theme.card_hover))
-                })
-                .on_click(cx.listener(move |shell, _event, _window, cx| {
-                    shell.load_feed(category, false, cx);
-                }))
-                .child(strings.categories[index])
-                .into_any_element()
+            ios_chip(
+                ("feed-category", index),
+                strings.categories[index],
+                is_active,
+                theme,
+            )
+            .on_click(cx.listener(move |shell, _event, _window, cx| {
+                shell.load_feed(category, false, cx);
+            }))
+            .into_any_element()
         })
         .collect();
 
     let body: AnyElement = match &shell.state.feed {
-        LoadState::Idle | LoadState::Loading => skeleton_grid(theme),
+        LoadState::Idle | LoadState::Loading => skeleton_home(theme, shell.state.skeleton_pulse),
         LoadState::Error(message) => {
             let message = message.clone();
             div()
@@ -72,20 +58,11 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                         .child(message),
                 )
                 .child(
-                    div()
-                        .id("feed-retry")
-                        .px(px(SP_LG))
-                        .py(px(SP_SM))
-                        .rounded(px(999.))
-                        .bg(theme.primary)
-                        .text_color(theme.on_primary)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .hover(|el| el.bg(theme.primary_hover))
-                        .on_click(cx.listener(move |shell, _event, _window, cx| {
+                    ios_pill("feed-retry", strings.retry.to_string(), true, false, theme).on_click(
+                        cx.listener(move |shell, _event, _window, cx| {
                             shell.load_feed(active, true, cx);
-                        }))
-                        .child(strings.retry),
+                        }),
+                    ),
                 )
                 .into_any_element()
         }
@@ -105,25 +82,22 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 let loading_more = shell.state.feed_loading_more;
                 column = column.child(
                     div().flex().justify_center().py(px(SP_SM)).child(
-                        div()
-                            .id("feed-load-more")
-                            .px(px(20.))
-                            .py(px(10.))
-                            .rounded(px(999.))
-                            .bg(theme.card)
-                            .text_size(px(TEXT_BASE))
-                            .text_color(theme.text_primary)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .hover(|el| el.bg(theme.card_hover))
-                            .on_click(cx.listener(|shell, _event, _window, cx| {
-                                shell.load_more_feed(cx);
-                            }))
-                            .child(if loading_more {
-                                strings.loading_more
+                        ios_pill(
+                            "feed-load-more",
+                            if loading_more {
+                                strings.loading_more.to_string()
                             } else {
-                                strings.load_more
-                            }),
+                                strings.load_more.to_string()
+                            },
+                            false,
+                            loading_more,
+                            theme,
+                        )
+                        .on_click(cx.listener(
+                            |shell, _event, _window, cx| {
+                                shell.load_more_feed(cx);
+                            },
+                        )),
                     ),
                 );
             }

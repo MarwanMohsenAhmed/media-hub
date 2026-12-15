@@ -1,5 +1,6 @@
 //! Channel page: YouTube-style header with avatar, bold title,
-//! high-contrast Subscribe toggle, video grid, and Load More.
+//! high-contrast iOS-tactile Subscribe toggle, video grid, Load More,
+//! and a dedicated pulsing channel skeleton.
 
 use gpui::{AnyElement, Context, FontWeight, ObjectFit, div, img, prelude::*, px};
 
@@ -7,17 +8,18 @@ use crate::state::LoadState;
 use crate::strings::Strings;
 use crate::theme::{RADIUS_LG, SP_LG, SP_MD, SP_SM, TEXT_2XL, TEXT_BASE, TEXT_LG, TEXT_SM, Theme};
 use crate::thumb_cache::ThumbState;
+use crate::ui::components::ios_button::ios_pill;
 use crate::ui::components::video_card;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::shell::AppShell;
-use crate::ui::views::skeleton_grid;
+use crate::ui::views::skeleton_channel;
 
 pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let theme = *Theme::global(cx);
     let strings = *Strings::global(cx);
 
     match &shell.state.channel {
-        LoadState::Idle | LoadState::Loading => skeleton_grid(theme),
+        LoadState::Idle | LoadState::Loading => skeleton_channel(theme, shell.state.skeleton_pulse),
         LoadState::Error(message) => {
             let message = message.clone();
             div()
@@ -154,19 +156,25 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                 .px(px(20.))
                                 .py(px(10.))
                                 .rounded(px(999.))
+                                .border_1()
                                 .cursor_pointer()
                                 .text_size(px(TEXT_BASE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .when(subscribed, |el| {
                                     el.bg(theme.card)
+                                        .border_color(theme.border)
                                         .text_color(theme.text_primary)
-                                        .hover(|el| el.bg(theme.card_hover))
+                                        .hover(move |el| {
+                                            el.bg(theme.card_hover).border_color(theme.text_muted)
+                                        })
                                 })
                                 .when(!subscribed, |el| {
                                     el.bg(theme.chip_active_bg)
+                                        .border_color(theme.chip_active_bg)
                                         .text_color(theme.chip_active_text)
                                         .hover(|el| el.opacity(0.9))
                                 })
+                                .active(|el| el.opacity(0.72))
                                 .on_click(cx.listener(move |shell, _event, _window, cx| {
                                     shell.toggle_subscription(
                                         channel_id.clone(),
@@ -191,25 +199,22 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 let loading_more = shell.state.channel_loading_more;
                 column = column.child(
                     div().flex().justify_center().py(px(SP_SM)).child(
-                        div()
-                            .id("channel-load-more")
-                            .px(px(20.))
-                            .py(px(10.))
-                            .rounded(px(999.))
-                            .bg(theme.card)
-                            .text_size(px(TEXT_BASE))
-                            .text_color(theme.text_primary)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .hover(|el| el.bg(theme.card_hover))
-                            .on_click(cx.listener(|shell, _event, _window, cx| {
-                                shell.load_more_channel(cx);
-                            }))
-                            .child(if loading_more {
-                                strings.loading_more
+                        ios_pill(
+                            "channel-load-more",
+                            if loading_more {
+                                strings.loading_more.to_string()
                             } else {
-                                strings.load_more
-                            }),
+                                strings.load_more.to_string()
+                            },
+                            false,
+                            loading_more,
+                            theme,
+                        )
+                        .on_click(cx.listener(
+                            |shell, _event, _window, cx| {
+                                shell.load_more_channel(cx);
+                            },
+                        )),
                     ),
                 );
             }

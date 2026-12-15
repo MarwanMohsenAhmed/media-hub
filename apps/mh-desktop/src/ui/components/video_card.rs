@@ -1,7 +1,7 @@
 //! Reusable YouTube-proportioned video card (312px wide):
 //! 16:9 12px-rounded thumbnail with duration badge, channel
 //! monogram avatar, 2-line 15px title, channel name, views/date,
-//! and compact 1-click download pill.
+//! and compact 1-click download pill with instant Added feedback.
 
 use gpui::{Context, FontWeight, ObjectFit, div, img, prelude::*, px};
 use mh_downloader::types::QualityPreset;
@@ -41,6 +41,7 @@ pub fn render(
     let download_card = card.clone();
     let preset = QualityPreset::from_key(&shell.state.settings.default_preset);
     let duration_label = mh_youtube::format_duration(card.duration_secs);
+    let just_added = shell.state.recently_queued.contains(&card.id);
 
     let thumbnail = div()
         .id(("video-thumb", idx))
@@ -50,8 +51,11 @@ pub fn render(
         .rounded(px(RADIUS_LG))
         .overflow_hidden()
         .bg(theme.thumb)
+        .border_1()
+        .border_color(theme.surface)
         .cursor_pointer()
-        .hover(|el| el.opacity(0.92))
+        .hover(|el| el.opacity(0.9).border_color(theme.border))
+        .active(|el| el.opacity(0.8))
         .on_click(cx.listener(move |shell, _event, _window, cx| {
             shell.open_watch(video_id.clone(), cx);
         }))
@@ -95,6 +99,8 @@ pub fn render(
         .h(px(36.))
         .rounded(px(999.))
         .bg(theme.card)
+        .border_1()
+        .border_color(theme.border)
         .text_size(px(TEXT_SM))
         .font_weight(FontWeight::BOLD)
         .text_color(theme.text_primary)
@@ -102,7 +108,8 @@ pub fn render(
     if !avatar_channel_id.is_empty() {
         avatar = avatar
             .cursor_pointer()
-            .hover(|el| el.bg(theme.card_hover))
+            .hover(|el| el.bg(theme.card_hover).border_color(theme.text_muted))
+            .active(|el| el.opacity(0.78))
             .on_click(cx.listener(move |shell, _event, _window, cx| {
                 shell.open_channel(avatar_channel_id.clone(), cx);
             }));
@@ -117,6 +124,7 @@ pub fn render(
         channel = channel
             .cursor_pointer()
             .hover(|el| el.text_color(theme.text_primary))
+            .active(|el| el.opacity(0.75))
             .on_click(cx.listener(move |shell, _event, _window, cx| {
                 shell.open_channel(channel_id.clone(), cx);
             }));
@@ -158,6 +166,7 @@ pub fn render(
                             .text_color(theme.text_primary)
                             .cursor_pointer()
                             .hover(|el| el.text_color(theme.primary))
+                            .active(|el| el.opacity(0.78))
                             .on_click(cx.listener(move |shell, _event, _window, cx| {
                                 shell.open_watch(title_video_id.clone(), cx);
                             }))
@@ -188,13 +197,23 @@ pub fn render(
                                     .px(px(10.))
                                     .py(px(5.))
                                     .rounded(px(999.))
-                                    .bg(theme.primary)
+                                    .bg(if just_added {
+                                        theme.success
+                                    } else {
+                                        theme.primary
+                                    })
                                     .text_color(theme.on_primary)
                                     .text_size(px(TEXT_XS))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
-                                    .hover(|el| el.bg(theme.primary_hover))
-                                    .active(|el| el.opacity(0.85))
+                                    .hover(move |el| {
+                                        el.bg(if just_added {
+                                            theme.success
+                                        } else {
+                                            theme.primary_hover
+                                        })
+                                    })
+                                    .active(|el| el.opacity(0.72))
                                     .on_click(cx.listener(move |shell, _event, _window, cx| {
                                         shell.start_quick_download(
                                             &download_card,
@@ -202,8 +221,20 @@ pub fn render(
                                             cx,
                                         );
                                     }))
-                                    .child(icon(Icon::Download, 13., theme.on_primary))
-                                    .child(strings.download),
+                                    .child(icon(
+                                        if just_added {
+                                            Icon::Check
+                                        } else {
+                                            Icon::Download
+                                        },
+                                        13.,
+                                        theme.on_primary,
+                                    ))
+                                    .child(if just_added {
+                                        strings.added_short
+                                    } else {
+                                        strings.download
+                                    }),
                             ),
                     ),
             ),

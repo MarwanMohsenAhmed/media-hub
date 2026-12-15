@@ -1,15 +1,14 @@
-//! Library view: watch history and subscriptions, both backed
-//! by mh-storage and hydrated at startup.
+//! Library view: watch history and subscriptions with iOS-tactile
+//! tabs, cards, and action pills, backed by mh-storage.
 
 use gpui::{AnyElement, Context, FontWeight, ObjectFit, div, img, prelude::*, px};
 use mh_youtube::VideoCard;
 
 use crate::state::LibraryTab;
 use crate::strings::Strings;
-use crate::theme::{
-    RADIUS_LG, RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_2XL, TEXT_BASE, TEXT_LG, TEXT_SM, Theme,
-};
+use crate::theme::{RADIUS_LG, SP_LG, SP_MD, SP_SM, TEXT_2XL, TEXT_BASE, TEXT_LG, TEXT_SM, Theme};
 use crate::thumb_cache::ThumbState;
+use crate::ui::components::ios_button::ios_chip;
 use crate::ui::components::video_card;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::shell::AppShell;
@@ -55,39 +54,17 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
         .enumerate()
         .map(|(idx, (tab, label, count))| {
             let selected = shell.state.library_tab == tab;
-            div()
-                .id(("library-tab", idx))
-                .flex()
-                .items_center()
-                .h(px(32.))
-                .px(px(SP_MD))
-                .rounded(px(RADIUS_SM))
-                .bg(if selected {
-                    theme.chip_active_bg
-                } else {
-                    theme.card
-                })
-                .text_size(px(TEXT_BASE))
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if selected {
-                    theme.chip_active_text
-                } else {
-                    theme.text_primary
-                })
-                .cursor_pointer()
-                .when(!selected, |el| {
-                    el.hover(move |style| style.bg(theme.card_hover))
-                })
-                .on_click(cx.listener(move |shell, _, _, cx| {
-                    shell.state.library_tab = tab;
-                    cx.notify();
-                }))
-                .child(strings.tab_count(label, count))
-                .into_any_element()
+            ios_chip(
+                ("library-tab", idx),
+                strings.tab_count(label, count),
+                selected,
+                theme,
+            )
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                shell.state.library_tab = tab;
+                cx.notify();
+            }))
+            .into_any_element()
         })
         .collect();
 
@@ -103,8 +80,11 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                     .py(px(SP_SM))
                     .rounded(px(999.))
                     .bg(theme.card)
+                    .border_1()
+                    .border_color(theme.border)
                     .cursor_pointer()
-                    .hover(move |style| style.bg(theme.card_hover))
+                    .hover(move |style| style.bg(theme.card_hover).border_color(theme.error))
+                    .active(|style| style.opacity(0.72))
                     .on_click(cx.listener(|shell, _, _, cx| {
                         shell.clear_watch_history(cx);
                     }))
@@ -214,7 +194,8 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                             .border_1()
                             .border_color(theme.border)
                             .cursor_pointer()
-                            .hover(move |style| style.bg(theme.card))
+                            .hover(move |style| style.bg(theme.card).border_color(theme.text_muted))
+                            .active(|style| style.opacity(0.78))
                             .on_click(cx.listener(move |shell, _, _, cx| {
                                 shell.open_channel(open_id.clone(), cx);
                             }))
@@ -234,11 +215,16 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                     .py(px(SP_SM))
                                     .rounded(px(999.))
                                     .bg(theme.card)
+                                    .border_1()
+                                    .border_color(theme.border)
                                     .text_size(px(TEXT_SM))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .cursor_pointer()
-                                    .hover(move |style| style.bg(theme.card_hover))
+                                    .hover(move |style| {
+                                        style.bg(theme.card_hover).border_color(theme.text_muted)
+                                    })
+                                    .active(|style| style.opacity(0.72))
                                     .on_click(cx.listener(move |shell, _, _, cx| {
                                         cx.stop_propagation();
                                         shell.unsubscribe_channel(unsub_id.clone(), cx);

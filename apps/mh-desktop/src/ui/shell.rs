@@ -1,6 +1,9 @@
 //! Application shell: omni-bar routing, download event
-//! listening with persistence, and the 3-zone YouTube layout
-//! (56px custom titlebar masthead, guide sidebar + stage, toast).
+//! listening with persistence, zero-idle-CPU loading slider &
+//! spring animation tickers, and the 3-zone YouTube layout
+//! (56px custom titlebar masthead, animated guide sidebar + stage, toast).
+
+use std::time::{Duration, Instant};
 
 use gpui::{Context, Entity, FocusHandle, Focusable, Window, actions, div, prelude::*, px};
 use mh_downloader::types::{DownloadJob, DownloadRequest, QualityPreset};
@@ -12,7 +15,7 @@ use mh_youtube::{FeedCategory, SearchFilter, VideoCard};
 
 use crate::bridge::TokioBridge;
 use crate::engines::Engines;
-use crate::state::{LoadState, Route, Toast, ToastKind, UiState};
+use crate::state::{LoadState, Route, Toast, ToastKind, ToolActionFeedback, UiState};
 use crate::strings::{Language, Strings};
 use crate::theme::{FONT_UI, RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, Theme, ThemeMode};
 use crate::thumb_cache::ThumbCacheEntity;
@@ -31,6 +34,8 @@ pub struct AppShell {
     pub thumbs: ThumbCacheEntity,
     active_fetch: Option<tokio::task::AbortHandle>,
     pub pending_tool_approval: Option<mh_tools::ToolKind>,
+    loading_ticker_running: bool,
+    spring_ticker_running: bool,
 }
 
 impl Focusable for AppShell {
@@ -66,13 +71,125 @@ impl AppShell {
             thumbs,
             active_fetch: None,
             pending_tool_approval: None,
+            loading_ticker_running: false,
+            spring_ticker_running: false,
         };
         shell.start_download_event_listener(cx);
         shell.load_feed(FeedCategory::Trending, false, cx);
         if shell.state.settings.check_tool_updates {
-            shell.check_tool_updates(cx);
+            shell.check_tool_updates(false, cx);
         }
         shell
+    }
+
+    /// Zero-idle-CPU ticker for the YouTube top loading slider and
+    /// pulsing page skeletons. Runs at ~60ms only while loading,
+    /// snaps cleanly to 1.0 on completion, holds 220ms, then exits.
+    fn ensure_loading_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.state.loading_bar_progress <= 0.0 || self.state.loading_bar_progress >= 1.0 {
+            self.state.loading_bar_progress = 0.08;
+        }
+        if self.loading_ticker_running {
+            return;
+        }
+        self.loading_ticker_running = true;
+        cx.spawn(async move |shell, cx| {
+            let mut ticks: u32 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                ticks = ticks.wrapping_add(1);
+                let mut still_loading = false;
+                let updated = shell.update(cx, |shell, cx| {
+                    if shell.state.is_any_loading() {
+                        still_loading = true;
+                        // If a tool install/update is active, blend real engine progress
+                        // into the top slider; otherwise ease asymptotically toward 0.88.
+                        let tool_frac = shell
+                            .state
+                            .tool_installs
+                            .values()
+                            .map(|p| p.fraction.clamp(0.0, 1.0))
+                            .fold(0.0_f32, f32::max);
+                        if tool_frac > 0.0 {
+                            let target = tool_frac.clamp(0.08, 0.96);
+                            shell.state.loading_bar_progress +=
+                                (target - shell.state.loading_bar_progress) * 0.35;
+                        } else {
+                            let remaining = 0.88 - shell.state.loading_bar_progress;
+                            if remaining > 0.002 {
+                                shell.state.loading_bar_progress += remaining * 0.09;
+                            }
+                        }
+                        if ticks.is_multiple_of(8) {
+                            shell.state.skeleton_pulse = !shell.state.skeleton_pulse;
+                        }
+                        cx.notify();
+                    } else {
+                        shell.state.loading_bar_progress = 1.0;
+                        shell.state.skeleton_pulse = false;
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+                if !still_loading {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(220))
+                        .await;
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.loading_ticker_running = false;
+                        if !shell.state.is_any_loading() {
+                            shell.state.loading_bar_progress = 0.0;
+                            cx.notify();
+                        } else {
+                            shell.ensure_loading_ticker(cx);
+                        }
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Zero-idle-CPU 60fps spring ticker for smooth sidebar collapse/expand
+    /// and iOS toggle switch thumb slides. Terminates immediately once all
+    /// springs settle within epsilon.
+    fn ensure_spring_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.spring_ticker_running {
+            return;
+        }
+        self.spring_ticker_running = true;
+        cx.spawn(async move |shell, cx| {
+            let mut last = Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let now = Instant::now();
+                let dt = now.duration_since(last).as_secs_f32().clamp(0.001, 0.05);
+                last = now;
+                let mut keep_going = false;
+                let updated = shell.update(cx, |shell, cx| {
+                    shell.state.sidebar_spring.step(dt);
+                    shell.state.sidebar_opacity_spring.step(dt);
+                    shell.state.switch_check_updates_spring.step(dt);
+                    shell.state.switch_auto_ytdlp_spring.step(dt);
+                    keep_going = shell.state.has_active_spring_anims();
+                    if !keep_going {
+                        shell.spring_ticker_running = false;
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() || !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
@@ -81,7 +198,7 @@ impl AppShell {
         if entering_settings {
             self.refresh_thumb_cache_size(cx);
             if self.state.settings.check_tool_updates {
-                self.check_tool_updates(cx);
+                self.check_tool_updates(false, cx);
             }
         }
         cx.notify();
@@ -89,6 +206,14 @@ impl AppShell {
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
+        let target = if self.state.sidebar_collapsed {
+            0.0
+        } else {
+            1.0
+        };
+        self.state.sidebar_spring.set_target(target);
+        self.state.sidebar_opacity_spring.set_target(target);
+        self.ensure_spring_ticker(cx);
         cx.notify();
     }
 
@@ -103,6 +228,7 @@ impl AppShell {
             Route::Playlist { playlist_id } => self.open_playlist(playlist_id, cx),
             Route::Watch { video_id } => self.open_watch(video_id, cx),
             Route::ExternalUrl { url } => self.open_external_url(url, cx),
+            Route::Settings => self.refresh_toolchain(true, cx),
             _ => {
                 self.state.toast = Some(Toast {
                     kind: ToastKind::Info,
@@ -154,6 +280,7 @@ impl AppShell {
         self.state.feed = LoadState::Loading;
         self.state.feed_cursor = None;
         self.state.feed_loading_more = false;
+        self.ensure_loading_ticker(cx);
         let youtube = Engines::global(cx).youtube.clone();
         self.active_fetch = Some(TokioBridge::spawn_abortable(
             cx,
@@ -184,6 +311,7 @@ impl AppShell {
             return;
         };
         self.state.feed_loading_more = true;
+        self.ensure_loading_ticker(cx);
         let youtube = Engines::global(cx).youtube.clone();
         TokioBridge::spawn_for_entity(
             cx,
@@ -219,6 +347,7 @@ impl AppShell {
         self.state.search_filter = filter;
         self.state.search = LoadState::Loading;
         self.state.search_cursor = None;
+        self.ensure_loading_ticker(cx);
         let engines = Engines::global(cx).clone();
         let recorded = query.clone();
         TokioBridge::spawn_detached(cx, async move {
@@ -254,6 +383,7 @@ impl AppShell {
         self.state.channel = LoadState::Loading;
         self.state.channel_cursor = None;
         self.state.channel_loading_more = false;
+        self.ensure_loading_ticker(cx);
         let youtube = Engines::global(cx).youtube.clone();
         self.active_fetch = Some(TokioBridge::spawn_abortable(
             cx,
@@ -284,6 +414,7 @@ impl AppShell {
             return;
         };
         self.state.channel_loading_more = true;
+        self.ensure_loading_ticker(cx);
         let youtube = Engines::global(cx).youtube.clone();
         TokioBridge::spawn_for_entity(
             cx,
@@ -317,6 +448,7 @@ impl AppShell {
         self.state.playlist = LoadState::Loading;
         self.state.playlist_cursor = None;
         self.state.playlist_loading_more = false;
+        self.ensure_loading_ticker(cx);
         let youtube = Engines::global(cx).youtube.clone();
         self.active_fetch = Some(TokioBridge::spawn_abortable(
             cx,
@@ -347,6 +479,7 @@ impl AppShell {
             return;
         };
         self.state.playlist_loading_more = true;
+        self.ensure_loading_ticker(cx);
         let youtube = Engines::global(cx).youtube.clone();
         TokioBridge::spawn_for_entity(
             cx,
@@ -380,6 +513,7 @@ impl AppShell {
         self.state.watch = LoadState::Loading;
         self.state.probe = LoadState::Idle;
         self.state.watch_desc_expanded = false;
+        self.ensure_loading_ticker(cx);
         let youtube = Engines::global(cx).youtube.clone();
         self.active_fetch = Some(TokioBridge::spawn_abortable(
             cx,
@@ -429,6 +563,7 @@ impl AppShell {
     pub fn probe_formats_for_url(&mut self, url: String, cx: &mut Context<Self>) {
         self.cancel_active_fetch();
         self.state.probe = LoadState::Loading;
+        self.ensure_loading_ticker(cx);
         let downloader = Engines::global(cx).downloader.clone();
         self.active_fetch = Some(TokioBridge::spawn_abortable(
             cx,
@@ -454,6 +589,18 @@ impl AppShell {
         preset: QualityPreset,
         cx: &mut Context<Self>,
     ) {
+        let card_id = card.id.clone();
+        self.state.recently_queued.insert(card_id.clone());
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2400))
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                shell.state.recently_queued.remove(&card_id);
+                cx.notify();
+            });
+        })
+        .detach();
         self.enqueue_download(
             DownloadRequest {
                 url: card.watch_url.clone(),
@@ -621,7 +768,12 @@ impl AppShell {
         cx.notify();
     }
 
-    pub fn refresh_toolchain(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_toolchain(&mut self, show_toast: bool, cx: &mut Context<Self>) {
+        if self.state.toolchain_checking {
+            return;
+        }
+        self.state.toolchain_checking = true;
+        self.ensure_loading_ticker(cx);
         let engines = Engines::global(cx).clone();
         TokioBridge::spawn_for_entity(
             cx,
@@ -637,14 +789,30 @@ impl AppShell {
                     .await;
                 snapshot
             },
-            |shell, snapshot, cx| {
+            move |shell, snapshot, cx| {
                 shell.state.toolchain = snapshot;
+                shell.state.toolchain_checking = false;
+                if show_toast {
+                    shell.state.toast = Some(Toast {
+                        kind: ToastKind::Info,
+                        message: Strings::global(cx).toolchain_rechecked.to_string(),
+                    });
+                }
                 cx.notify();
             },
         );
+        cx.notify();
     }
 
-    pub fn check_tool_updates(&mut self, cx: &mut Context<Self>) {
+    pub fn check_tool_updates(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
+        if self.state.updates_checking {
+            return;
+        }
+        self.state.updates_checking = true;
+        if user_initiated {
+            self.state.updates_last_result = None;
+        }
+        self.ensure_loading_ticker(cx);
         let engines = Engines::global(cx).clone();
         TokioBridge::spawn_for_entity(
             cx,
@@ -661,10 +829,14 @@ impl AppShell {
                 }
                 found
             },
-            |shell, found, cx| {
+            move |shell, found, cx| {
+                shell.state.updates_checking = false;
                 let has_updates = !found.is_empty();
                 shell.state.tool_updates = found.into_iter().collect();
+                let strings = *Strings::global(cx);
                 if has_updates {
+                    shell.state.updates_last_result =
+                        Some(strings.updates_available_toast.to_string());
                     if shell.state.settings.auto_update_ytdlp
                         && shell
                             .state
@@ -676,34 +848,66 @@ impl AppShell {
                     } else {
                         shell.state.toast = Some(Toast {
                             kind: ToastKind::Success,
-                            message: Strings::global(cx).updates_available_toast.to_string(),
+                            message: strings.updates_available_toast.to_string(),
+                        });
+                    }
+                } else {
+                    shell.state.updates_last_result = Some(strings.all_up_to_date.to_string());
+                    if user_initiated {
+                        shell.state.toast = Some(Toast {
+                            kind: ToastKind::Info,
+                            message: strings.all_up_to_date.to_string(),
                         });
                     }
                 }
                 cx.notify();
             },
         );
+        cx.notify();
     }
 
     pub fn set_check_tool_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.state.settings.check_tool_updates = enabled;
+        self.state
+            .switch_check_updates_spring
+            .set_target(if enabled { 1.0 } else { 0.0 });
+        self.ensure_spring_ticker(cx);
         self.persist_settings(cx);
         cx.notify();
     }
 
     pub fn set_auto_update_ytdlp(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.state.settings.auto_update_ytdlp = enabled;
+        self.state
+            .switch_auto_ytdlp_spring
+            .set_target(if enabled { 1.0 } else { 0.0 });
+        self.ensure_spring_ticker(cx);
         self.persist_settings(cx);
         cx.notify();
     }
 
     pub fn install_tool(&mut self, kind: mh_tools::ToolKind, cx: &mut Context<Self>) {
+        if self.state.tool_installs.contains_key(&kind) {
+            return;
+        }
         // yt-dlp is critical and updates freely; FFmpeg/Deno
         // downloads need a second confirming click.
         let approved = self.pending_tool_approval == Some(kind);
         if approved {
             self.pending_tool_approval = None;
         }
+        self.state.tool_feedback.remove(&kind);
+        // Immediate frame-0 visual feedback so the button never feels dead.
+        self.state.tool_installs.insert(
+            kind,
+            mh_tools::InstallProgress {
+                tool: kind,
+                fraction: 0.06,
+                message: Strings::global(cx).checking.to_string(),
+                done: false,
+            },
+        );
+        self.ensure_loading_ticker(cx);
         let engines = Engines::global(cx).clone();
         let (sender, receiver) = async_channel::bounded::<mh_tools::InstallProgress>(64);
         cx.spawn(async move |shell, cx| {
@@ -730,28 +934,58 @@ impl AppShell {
             move |shell, result, cx| {
                 shell.state.tool_installs.remove(&kind);
                 let strings = *Strings::global(cx);
-                shell.state.toast = Some(match result {
-                    Ok(mh_tools::EnsureOutcome::AlreadyReady(_)) => Toast {
-                        kind: ToastKind::Success,
-                        message: strings.tool_up_to_date.to_string(),
-                    },
+                let (feedback, toast) = match result {
+                    Ok(mh_tools::EnsureOutcome::AlreadyReady(_)) => {
+                        shell.state.tool_updates.remove(&kind);
+                        (
+                            ToolActionFeedback::UpToDate,
+                            Toast {
+                                kind: ToastKind::Info,
+                                message: strings.tool_up_to_date.to_string(),
+                            },
+                        )
+                    }
                     Ok(mh_tools::EnsureOutcome::NeedsApproval(_)) => {
                         shell.pending_tool_approval = Some(kind);
-                        Toast {
-                            kind: ToastKind::Success,
-                            message: strings.tool_approval_needed.to_string(),
-                        }
+                        (
+                            ToolActionFeedback::NeedsApproval,
+                            Toast {
+                                kind: ToastKind::Info,
+                                message: strings.tool_approval_needed.to_string(),
+                            },
+                        )
                     }
-                    Ok(_) => Toast {
-                        kind: ToastKind::Success,
-                        message: strings.tool_installed.to_string(),
-                    },
-                    Err(_) => Toast {
-                        kind: ToastKind::Error,
-                        message: strings.tool_install_failed.to_string(),
-                    },
-                });
-                shell.refresh_toolchain(cx);
+                    Ok(mh_tools::EnsureOutcome::Updated(_)) => {
+                        shell.state.tool_updates.remove(&kind);
+                        (
+                            ToolActionFeedback::Updated,
+                            Toast {
+                                kind: ToastKind::Success,
+                                message: strings.tool_updated.to_string(),
+                            },
+                        )
+                    }
+                    Ok(mh_tools::EnsureOutcome::Installed(_)) => {
+                        shell.state.tool_updates.remove(&kind);
+                        (
+                            ToolActionFeedback::Installed,
+                            Toast {
+                                kind: ToastKind::Success,
+                                message: strings.tool_installed.to_string(),
+                            },
+                        )
+                    }
+                    Err(_) => (
+                        ToolActionFeedback::Failed,
+                        Toast {
+                            kind: ToastKind::Error,
+                            message: strings.tool_install_failed.to_string(),
+                        },
+                    ),
+                };
+                shell.state.tool_feedback.insert(kind, feedback);
+                shell.state.toast = Some(toast);
+                shell.refresh_toolchain(false, cx);
                 cx.notify();
             },
         );
@@ -928,7 +1162,13 @@ impl Render for AppShell {
             .size_full()
             .bg(theme.background)
             .text_color(theme.text_primary)
-            .child(render_topbar(self.omnibar.clone(), is_maximized, theme, cx));
+            .child(render_topbar(
+                self.omnibar.clone(),
+                is_maximized,
+                self.state.loading_bar_progress,
+                theme,
+                cx,
+            ));
 
         if !self.state.toolchain.all_ready() {
             root = root.child(
@@ -954,6 +1194,7 @@ impl Render for AppShell {
                             .text_color(theme.on_primary)
                             .cursor_pointer()
                             .hover(|el| el.bg(theme.primary_hover))
+                            .active(|el| el.opacity(0.72))
                             .on_click(cx.listener(|shell, _event, _window, cx| {
                                 shell.navigate(Route::Settings, cx);
                             }))
@@ -968,7 +1209,8 @@ impl Render for AppShell {
                 .flex_1()
                 .overflow_hidden()
                 .child(render_sidebar(
-                    self.state.sidebar_collapsed,
+                    self.state.sidebar_spring.value,
+                    self.state.sidebar_opacity_spring.value,
                     &self.state.route.clone(),
                     self.state.active_download_count(),
                     theme,
@@ -1014,6 +1256,7 @@ impl Render for AppShell {
                             .rounded(px(RADIUS_SM))
                             .cursor_pointer()
                             .hover(|el| el.bg(theme.card_hover))
+                            .active(|el| el.opacity(0.72))
                             .on_click(cx.listener(|shell, _event, _window, cx| {
                                 shell.state.toast = None;
                                 cx.notify();

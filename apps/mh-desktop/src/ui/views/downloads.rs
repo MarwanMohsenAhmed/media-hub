@@ -1,6 +1,6 @@
-//! Downloads manager: YouTube-matched filter chips, live progress,
-//! and full pause/resume/cancel/play/folder/remove controls keyed
-//! by stable job IDs.
+//! Downloads manager: YouTube-matched iOS-tactile filter chips,
+//! live progress, and full pause/resume/cancel/play/folder/remove
+//! controls keyed by stable job IDs.
 
 use gpui::{
     AnyElement, Context, FontWeight, ObjectFit, Rgba, SharedString, div, img, prelude::*, px,
@@ -15,6 +15,7 @@ use crate::theme::{
     TEXT_XS, Theme,
 };
 use crate::thumb_cache::ThumbState;
+use crate::ui::components::ios_button::ios_chip;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::shell::{AppShell, open_path_in_os};
 
@@ -25,10 +26,10 @@ fn action_button(
     primary: bool,
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    let (bg, fg) = if primary {
-        (theme.primary, theme.on_primary)
+    let (bg, fg, border) = if primary {
+        (theme.primary, theme.on_primary, theme.primary)
     } else {
-        (theme.card, theme.text_primary)
+        (theme.card, theme.text_primary, theme.border)
     };
     div()
         .id(id)
@@ -39,14 +40,23 @@ fn action_button(
         .py(px(SP_SM))
         .rounded(px(999.))
         .bg(bg)
+        .border_1()
+        .border_color(border)
         .cursor_pointer()
         .hover(move |style| {
-            style.bg(if primary {
-                theme.primary_hover
-            } else {
-                theme.card_hover
-            })
+            style
+                .bg(if primary {
+                    theme.primary_hover
+                } else {
+                    theme.card_hover
+                })
+                .border_color(if primary {
+                    theme.primary_hover
+                } else {
+                    theme.text_muted
+                })
         })
+        .active(|style| style.opacity(0.72))
         .child(icon(icon_kind, 15., fg))
         .child(
             div()
@@ -358,39 +368,17 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
         .enumerate()
         .map(|(idx, (tab, label, count))| {
             let selected = shell.state.download_tab == tab;
-            div()
-                .id(("download-tab", idx))
-                .flex()
-                .items_center()
-                .h(px(32.))
-                .px(px(SP_MD))
-                .rounded(px(RADIUS_SM))
-                .bg(if selected {
-                    theme.chip_active_bg
-                } else {
-                    theme.card
-                })
-                .text_size(px(TEXT_BASE))
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if selected {
-                    theme.chip_active_text
-                } else {
-                    theme.text_primary
-                })
-                .cursor_pointer()
-                .when(!selected, |el| {
-                    el.hover(move |style| style.bg(theme.card_hover))
-                })
-                .on_click(cx.listener(move |shell, _, _, cx| {
-                    shell.state.download_tab = tab;
-                    cx.notify();
-                }))
-                .child(strings.tab_count(label, count))
-                .into_any_element()
+            ios_chip(
+                ("download-tab", idx),
+                strings.tab_count(label, count),
+                selected,
+                theme,
+            )
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                shell.state.download_tab = tab;
+                cx.notify();
+            }))
+            .into_any_element()
         })
         .collect();
 
@@ -458,6 +446,6 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
         } else {
             None
         })
-        .child(div().flex().flex_col().gap(px(SP_MD)).children(rows))
+        .children(rows)
         .into_any_element()
 }

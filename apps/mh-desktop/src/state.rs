@@ -4,9 +4,10 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::ui::components::ios_button::Spring1D;
 use mh_downloader::types::{DownloadJob, JobStatus, ProbedMedia, QualityPreset};
 use mh_storage::types::{StoredDownload, StoredHistoryItem, StoredSettings, StoredSubscription};
 use mh_tools::{InstallProgress, ToolKind, ToolchainSnapshot};
@@ -35,6 +36,21 @@ pub enum LoadState<T> {
     Loading,
     Ready(T),
     Error(String),
+}
+
+impl<T> LoadState<T> {
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolActionFeedback {
+    UpToDate,
+    Installed,
+    Updated,
+    NeedsApproval,
+    Failed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +93,12 @@ pub struct StartupBundle {
 pub struct UiState {
     pub route: Route,
     pub sidebar_collapsed: bool,
+    /// Split Apple WWDC23 damped harmonic oscillator springs:
+    /// underdamped for geometry (width/thumb), critically damped (bounce=0) for opacity.
+    pub sidebar_spring: Spring1D,
+    pub sidebar_opacity_spring: Spring1D,
+    pub switch_check_updates_spring: Spring1D,
+    pub switch_auto_ytdlp_spring: Spring1D,
     pub toast: Option<Toast>,
     pub feed: LoadState<Paged<VideoCard>>,
     pub feed_category: FeedCategory,
@@ -104,6 +126,13 @@ pub struct UiState {
     pub toolchain: ToolchainSnapshot,
     pub tool_installs: HashMap<ToolKind, InstallProgress>,
     pub tool_updates: HashMap<ToolKind, String>,
+    pub tool_feedback: HashMap<ToolKind, ToolActionFeedback>,
+    pub toolchain_checking: bool,
+    pub updates_checking: bool,
+    pub updates_last_result: Option<String>,
+    pub recently_queued: HashSet<String>,
+    pub loading_bar_progress: f32,
+    pub skeleton_pulse: bool,
     pub thumb_cache_bytes: u64,
 }
 
@@ -114,9 +143,23 @@ impl UiState {
             .iter()
             .map(|stored| stored_to_job(stored, &bundle.settings.download_dir))
             .collect();
+        let check_init = if bundle.settings.check_tool_updates {
+            1.0
+        } else {
+            0.0
+        };
+        let auto_init = if bundle.settings.auto_update_ytdlp {
+            1.0
+        } else {
+            0.0
+        };
         Self {
             route: Route::Home,
             sidebar_collapsed: false,
+            sidebar_spring: Spring1D::new(1.0, 0.34, 0.14),
+            sidebar_opacity_spring: Spring1D::new(1.0, 0.24, 0.0),
+            switch_check_updates_spring: Spring1D::new(check_init, 0.32, 0.15),
+            switch_auto_ytdlp_spring: Spring1D::new(auto_init, 0.32, 0.15),
             toast: None,
             feed: LoadState::Idle,
             feed_category: FeedCategory::Trending,
@@ -144,8 +187,41 @@ impl UiState {
             toolchain: bundle.toolchain,
             tool_installs: HashMap::new(),
             tool_updates: HashMap::new(),
+            tool_feedback: HashMap::new(),
+            toolchain_checking: false,
+            updates_checking: false,
+            updates_last_result: None,
+            recently_queued: HashSet::new(),
+            loading_bar_progress: 0.0,
+            skeleton_pulse: false,
             thumb_cache_bytes: 0,
         }
+    }
+
+    /// True whenever any page fetch, pagination, probe, or tool
+    /// check/install is in flight — drives the YouTube top slider.
+    pub fn is_any_loading(&self) -> bool {
+        self.feed.is_loading()
+            || self.feed_loading_more
+            || self.search.is_loading()
+            || self.channel.is_loading()
+            || self.channel_loading_more
+            || self.playlist.is_loading()
+            || self.playlist_loading_more
+            || self.watch.is_loading()
+            || self.probe.is_loading()
+            || self.toolchain_checking
+            || self.updates_checking
+            || !self.tool_installs.is_empty()
+    }
+
+    /// True while any spring-interpolated UI control (sidebar or iOS switches)
+    /// has not yet settled on its target value.
+    pub fn has_active_spring_anims(&self) -> bool {
+        !self.sidebar_spring.is_settled()
+            || !self.sidebar_opacity_spring.is_settled()
+            || !self.switch_check_updates_spring.is_settled()
+            || !self.switch_auto_ytdlp_spring.is_settled()
     }
 
     pub fn active_download_count(&self) -> usize {
@@ -229,6 +305,12 @@ mod tests {
         assert!(state.is_subscribed("UC1"));
         assert!(!state.is_subscribed("UC2"));
         assert_eq!(state.active_download_count(), 0);
+        assert!(!state.is_any_loading());
+        assert!(!state.has_active_spring_anims());
+        state.sidebar_spring.set_target(0.0);
+        assert!(state.has_active_spring_anims());
+        state.feed = LoadState::Loading;
+        assert!(state.is_any_loading());
         let job = DownloadJob {
             id: "job-1".to_string(),
             url: "https://youtu.be/x".to_string(),

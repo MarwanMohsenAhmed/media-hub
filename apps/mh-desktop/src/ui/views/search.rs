@@ -1,17 +1,16 @@
-//! Search results: YouTube filter chips, channel/playlist rows,
-//! and a wrapping video grid.
+//! Search results: YouTube iOS-tactile filter chips, channel/playlist
+//! rows, wrapping video grid, and a dedicated pulsing search skeleton.
 
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 use mh_youtube::{SearchFilter, SearchItem};
 
 use crate::state::LoadState;
 use crate::strings::Strings;
-use crate::theme::{
-    RADIUS_LG, RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, TEXT_SM, TEXT_XL, Theme,
-};
+use crate::theme::{RADIUS_LG, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, TEXT_SM, TEXT_XL, Theme};
+use crate::ui::components::ios_button::{ios_chip, ios_pill};
 use crate::ui::components::video_card;
 use crate::ui::shell::AppShell;
-use crate::ui::views::skeleton_grid;
+use crate::ui::views::skeleton_search;
 
 fn join_non_empty(parts: &[&str]) -> String {
     parts
@@ -35,36 +34,21 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
             let filter = *filter;
             let is_active = filter == active_filter;
             let pill_query = query.clone();
-            div()
-                .id(("search-filter", index))
-                .flex()
-                .items_center()
-                .h(px(32.))
-                .px(px(SP_MD))
-                .rounded(px(RADIUS_SM))
-                .text_size(px(TEXT_BASE))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .when(is_active, |el| {
-                    el.bg(theme.chip_active_bg)
-                        .text_color(theme.chip_active_text)
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(!is_active, |el| {
-                    el.bg(theme.card)
-                        .text_color(theme.text_primary)
-                        .hover(|el| el.bg(theme.card_hover))
-                })
-                .on_click(cx.listener(move |shell, _event, _window, cx| {
-                    shell.run_search(pill_query.clone(), filter, cx);
-                }))
-                .child(strings.search_filters[index])
-                .into_any_element()
+            ios_chip(
+                ("search-filter", index),
+                strings.search_filters[index],
+                is_active,
+                theme,
+            )
+            .on_click(cx.listener(move |shell, _event, _window, cx| {
+                shell.run_search(pill_query.clone(), filter, cx);
+            }))
+            .into_any_element()
         })
         .collect();
 
     let body: AnyElement = match &shell.state.search {
-        LoadState::Idle | LoadState::Loading => skeleton_grid(theme),
+        LoadState::Idle | LoadState::Loading => skeleton_search(theme, shell.state.skeleton_pulse),
         LoadState::Error(message) => {
             let message = message.clone();
             let retry_query = query.clone();
@@ -86,20 +70,18 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                         .child(message),
                 )
                 .child(
-                    div()
-                        .id("search-retry")
-                        .px(px(SP_LG))
-                        .py(px(SP_SM))
-                        .rounded(px(999.))
-                        .bg(theme.primary)
-                        .text_color(theme.on_primary)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .hover(|el| el.bg(theme.primary_hover))
-                        .on_click(cx.listener(move |shell, _event, _window, cx| {
+                    ios_pill(
+                        "search-retry",
+                        strings.retry.to_string(),
+                        true,
+                        false,
+                        theme,
+                    )
+                    .on_click(cx.listener(
+                        move |shell, _event, _window, cx| {
                             shell.run_search(retry_query.clone(), active_filter, cx);
-                        }))
-                        .child(strings.retry),
+                        },
+                    )),
                 )
                 .into_any_element()
         }
@@ -139,7 +121,8 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                 .border_1()
                                 .border_color(theme.border)
                                 .cursor_pointer()
-                                .hover(|el| el.bg(theme.card))
+                                .hover(move |el| el.bg(theme.card).border_color(theme.text_muted))
+                                .active(|el| el.opacity(0.78))
                                 .on_click(cx.listener(move |shell, _event, _window, cx| {
                                     shell.open_channel(channel_id.clone(), cx);
                                 }))
@@ -180,7 +163,8 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                 .border_1()
                                 .border_color(theme.border)
                                 .cursor_pointer()
-                                .hover(|el| el.bg(theme.card))
+                                .hover(move |el| el.bg(theme.card).border_color(theme.text_muted))
+                                .active(|el| el.opacity(0.78))
                                 .on_click(cx.listener(move |shell, _event, _window, cx| {
                                     shell.open_playlist(playlist_id.clone(), cx);
                                 }))

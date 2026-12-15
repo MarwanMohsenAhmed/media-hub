@@ -1,5 +1,6 @@
-//! Playlist page: YouTube-style header card with Download All,
-//! wrapping video grid, and Load More pagination.
+//! Playlist page: YouTube-style header card with iOS-tactile
+//! Download All button, wrapping video grid, Load More pagination,
+//! and a dedicated pulsing playlist skeleton.
 
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 use mh_downloader::types::QualityPreset;
@@ -7,17 +8,20 @@ use mh_downloader::types::QualityPreset;
 use crate::state::LoadState;
 use crate::strings::Strings;
 use crate::theme::{RADIUS_LG, SP_LG, SP_MD, SP_SM, TEXT_2XL, TEXT_BASE, TEXT_LG, TEXT_SM, Theme};
+use crate::ui::components::ios_button::ios_pill;
 use crate::ui::components::video_card;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::shell::AppShell;
-use crate::ui::views::skeleton_grid;
+use crate::ui::views::skeleton_playlist;
 
 pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let theme = *Theme::global(cx);
     let strings = *Strings::global(cx);
 
     match &shell.state.playlist {
-        LoadState::Idle | LoadState::Loading => skeleton_grid(theme),
+        LoadState::Idle | LoadState::Loading => {
+            skeleton_playlist(theme, shell.state.skeleton_pulse)
+        }
         LoadState::Error(message) => {
             let message = message.clone();
             div()
@@ -101,12 +105,16 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                 .py(px(10.))
                                 .rounded(px(999.))
                                 .bg(theme.primary)
+                                .border_1()
+                                .border_color(theme.primary)
                                 .text_color(theme.on_primary)
                                 .text_size(px(TEXT_BASE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
-                                .hover(|el| el.bg(theme.primary_hover))
-                                .active(|el| el.opacity(0.85))
+                                .hover(|el| {
+                                    el.bg(theme.primary_hover).border_color(theme.primary_hover)
+                                })
+                                .active(|el| el.opacity(0.72))
                                 .on_click(cx.listener(move |shell, _event, _window, cx| {
                                     for video in &videos {
                                         shell.start_quick_download(video, preset.clone(), cx);
@@ -122,25 +130,22 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 let loading_more = shell.state.playlist_loading_more;
                 column = column.child(
                     div().flex().justify_center().py(px(SP_SM)).child(
-                        div()
-                            .id("playlist-load-more")
-                            .px(px(20.))
-                            .py(px(10.))
-                            .rounded(px(999.))
-                            .bg(theme.card)
-                            .text_size(px(TEXT_BASE))
-                            .text_color(theme.text_primary)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .hover(|el| el.bg(theme.card_hover))
-                            .on_click(cx.listener(|shell, _event, _window, cx| {
-                                shell.load_more_playlist(cx);
-                            }))
-                            .child(if loading_more {
-                                strings.loading_more
+                        ios_pill(
+                            "playlist-load-more",
+                            if loading_more {
+                                strings.loading_more.to_string()
                             } else {
-                                strings.load_more
-                            }),
+                                strings.load_more.to_string()
+                            },
+                            false,
+                            loading_more,
+                            theme,
+                        )
+                        .on_click(cx.listener(
+                            |shell, _event, _window, cx| {
+                                shell.load_more_playlist(cx);
+                            },
+                        )),
                     ),
                 );
             }
