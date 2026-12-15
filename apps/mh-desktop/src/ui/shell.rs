@@ -69,6 +69,9 @@ impl AppShell {
         };
         shell.start_download_event_listener(cx);
         shell.load_feed(FeedCategory::Trending, false, cx);
+        if shell.state.settings.check_tool_updates {
+            shell.check_tool_updates(cx);
+        }
         shell
     }
 
@@ -77,6 +80,9 @@ impl AppShell {
         self.state.route = route;
         if entering_settings {
             self.refresh_thumb_cache_size(cx);
+            if self.state.settings.check_tool_updates {
+                self.check_tool_updates(cx);
+            }
         }
         cx.notify();
     }
@@ -636,6 +642,59 @@ impl AppShell {
                 cx.notify();
             },
         );
+    }
+
+    pub fn check_tool_updates(&mut self, cx: &mut Context<Self>) {
+        let engines = Engines::global(cx).clone();
+        TokioBridge::spawn_for_entity(
+            cx,
+            async move {
+                let mut found = Vec::new();
+                for kind in [
+                    mh_tools::ToolKind::YtDlp,
+                    mh_tools::ToolKind::Ffmpeg,
+                    mh_tools::ToolKind::Deno,
+                ] {
+                    if let Some(latest) = engines.tools.check_update(kind).await {
+                        found.push((kind, latest));
+                    }
+                }
+                found
+            },
+            |shell, found, cx| {
+                let has_updates = !found.is_empty();
+                shell.state.tool_updates = found.into_iter().collect();
+                if has_updates {
+                    if shell.state.settings.auto_update_ytdlp
+                        && shell
+                            .state
+                            .tool_updates
+                            .contains_key(&mh_tools::ToolKind::YtDlp)
+                    {
+                        shell.pending_tool_approval = Some(mh_tools::ToolKind::YtDlp);
+                        shell.install_tool(mh_tools::ToolKind::YtDlp, cx);
+                    } else {
+                        shell.state.toast = Some(Toast {
+                            kind: ToastKind::Success,
+                            message: Strings::global(cx).updates_available_toast.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn set_check_tool_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.settings.check_tool_updates = enabled;
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_auto_update_ytdlp(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.settings.auto_update_ytdlp = enabled;
+        self.persist_settings(cx);
+        cx.notify();
     }
 
     pub fn install_tool(&mut self, kind: mh_tools::ToolKind, cx: &mut Context<Self>) {

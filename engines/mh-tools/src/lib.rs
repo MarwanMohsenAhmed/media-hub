@@ -212,6 +212,18 @@ impl ToolManager {
         Ok(detect::inspect_tool(&self.bin_dir, kind).await)
     }
 
+    /// Latest available version when the installed copy is
+    /// outdated, without downloading anything.
+    pub async fn check_update(&self, kind: ToolKind) -> Option<String> {
+        let current = detect::inspect_tool(&self.bin_dir, kind).await;
+        if !current.is_ready() {
+            return None;
+        }
+        let latest = latest_version(kind).await?;
+        let installed = current.version.unwrap_or_default();
+        version_is_older(&installed, &latest).then_some(latest)
+    }
+
     /// Make sure a tool is present and current, downloading only
     /// when genuinely needed:
     /// 1. Inspect first — managed bin, then PATH, then common
@@ -234,7 +246,7 @@ impl ToolManager {
         // yt-dlp is critical (site extractors break weekly) and
         // updates freely; FFmpeg and Deno change slowly, so any
         // download for them needs explicit approval first.
-        let may_download = approved || kind == ToolKind::YtDlp;
+        let may_download = approved;
         if !current.is_ready() {
             if !may_download {
                 return Ok(EnsureOutcome::NeedsApproval(current));

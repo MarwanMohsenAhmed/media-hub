@@ -103,6 +103,7 @@ pub struct UiState {
     pub settings: StoredSettings,
     pub toolchain: ToolchainSnapshot,
     pub tool_installs: HashMap<ToolKind, InstallProgress>,
+    pub tool_updates: HashMap<ToolKind, String>,
     pub thumb_cache_bytes: u64,
 }
 
@@ -142,6 +143,7 @@ impl UiState {
             settings: bundle.settings,
             toolchain: bundle.toolchain,
             tool_installs: HashMap::new(),
+            tool_updates: HashMap::new(),
             thumb_cache_bytes: 0,
         }
     }

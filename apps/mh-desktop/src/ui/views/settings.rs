@@ -136,10 +136,13 @@ fn tool_card(
             div()
                 .text_size(px(TEXT_SM))
                 .text_color(theme.text_secondary)
-                .child(if ready {
-                    format!("{version} \u{b7} {source}")
-                } else {
-                    source.to_string()
+                .child(match shell.state.tool_updates.get(&kind) {
+                    Some(latest) => format!(
+                        "{version} \u{b7} {source} \u{b7} {} {latest}",
+                        strings.update_available
+                    ),
+                    None if ready => format!("{version} \u{b7} {source}"),
+                    None => source.to_string(),
                 }),
         )
         .children(installing.as_ref().map(|progress| {
@@ -378,6 +381,69 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
         )
         .into_any_element();
 
+    let toggle_row = |id: &'static str,
+                      text: &'static str,
+                      enabled: bool,
+                      on_toggle: fn(&mut AppShell, bool, &mut Context<AppShell>),
+                      cx: &mut Context<AppShell>|
+     -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(label(text, theme))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(SP_SM))
+                    .children([true, false].map(|value| {
+                        pill(
+                            (id, value as usize),
+                            if value {
+                                strings.on_label.to_string()
+                            } else {
+                                strings.off_label.to_string()
+                            },
+                            enabled == value,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |shell, _, _, cx| on_toggle(shell, value, cx)))
+                        .into_any_element()
+                    })),
+            )
+            .into_any_element()
+    };
+    let updates_body = div()
+        .flex()
+        .flex_col()
+        .gap(px(SP_MD))
+        .child(toggle_row(
+            "check-updates",
+            strings.check_updates_label,
+            settings.check_tool_updates,
+            AppShell::set_check_tool_updates,
+            cx,
+        ))
+        .child(toggle_row(
+            "auto-ytdlp",
+            strings.auto_update_ytdlp_label,
+            settings.auto_update_ytdlp,
+            AppShell::set_auto_update_ytdlp,
+            cx,
+        ))
+        .child(
+            div().flex().child(
+                pill(
+                    "check-updates-now",
+                    strings.check_updates_now.to_string(),
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(|shell, _, _, cx| shell.check_tool_updates(cx))),
+            ),
+        )
+        .into_any_element();
+
     let maintenance_body = div()
         .flex()
         .flex_col()
@@ -434,6 +500,7 @@ pub fn render(shell: &mut AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 ),
         )
         .child(section(strings.section_engines, theme, engines_body))
+        .child(section(strings.updates_section, theme, updates_body))
         .child(section(strings.section_downloads, theme, downloads_body))
         .child(section(strings.section_appearance, theme, appearance_body))
         .child(section(

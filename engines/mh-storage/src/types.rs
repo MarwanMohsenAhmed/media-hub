@@ -16,6 +16,17 @@ pub struct StoredSettings {
     pub dark_mode: bool,
     pub country_code: String,
     pub language_code: String,
+    /// Check tool updates on startup and when opening Settings.
+    #[serde(default = "default_true")]
+    pub check_tool_updates: bool,
+    /// Patch yt-dlp automatically when an update is found.
+    /// FFmpeg/Deno always need explicit approval.
+    #[serde(default)]
+    pub auto_update_ytdlp: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for StoredSettings {
@@ -31,6 +42,8 @@ impl Default for StoredSettings {
             dark_mode: true,
             country_code: "US".to_string(),
             language_code: "en".to_string(),
+            check_tool_updates: true,
+            auto_update_ytdlp: false,
         }
     }
 }
