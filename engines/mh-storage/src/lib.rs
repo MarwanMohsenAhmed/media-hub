@@ -461,6 +461,8 @@ mod tests {
             dark_mode: false,
             country_code: "EG".to_string(),
             language_code: "ar".to_string(),
+            check_tool_updates: false,
+            auto_update_ytdlp: true,
         };
         engine.save_settings(&custom).await.unwrap();
         assert_eq!(engine.load_settings().await.unwrap(), custom);
