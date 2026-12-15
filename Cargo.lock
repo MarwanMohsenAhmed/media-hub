@@ -3497,6 +3497,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "mh-downloader",
+ "mh-router",
  "mh-storage",
  "mh-thumbnails",
  "mh-tools",

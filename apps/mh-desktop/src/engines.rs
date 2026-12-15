@@ -11,6 +11,8 @@ use mh_downloader::types::DownloaderConfig;
 use mh_storage::{StorageEngine, default_data_dir};
 use mh_thumbnails::ThumbnailEngine;
 use mh_tools::{ToolInfo, ToolManager};
+
+use crate::state::StartupBundle;
 use mh_youtube::{YouTubeConfig, YouTubeEngine};
 
 /// Every engine the desktop app uses, cheap to clone: each engine
@@ -34,11 +36,26 @@ impl Engines {
     /// Build all engines. Runs on the Tokio bridge during
     /// bootstrap, never on the UI thread: opening storage and
     /// inspecting tools touch disk and spawn version probes.
-    pub async fn build() -> Result<Self> {
+    pub async fn build() -> Result<(Self, StartupBundle)> {
         let tools = ToolManager::new_default();
         let storage = StorageEngine::open_default().await?;
-        let settings = storage.load_settings().await?;
-        let snapshot = tools.inspect_all().await;
+        // Hydrate everything concurrently: settings, history,
+        // subscriptions, downloads, and toolchain state.
+        let (settings, history, subscriptions, downloads, snapshot) = tokio::join!(
+            storage.load_settings(),
+            storage.list_history(200),
+            storage.list_subscriptions(),
+            storage.list_downloads(),
+            tools.inspect_all(),
+        );
+        let settings = settings?;
+        let bundle = StartupBundle {
+            settings: settings.clone(),
+            history: history?,
+            subscriptions: subscriptions?,
+            downloads: downloads?,
+            toolchain: snapshot.clone(),
+        };
         let ready_path = |info: &Option<ToolInfo>| {
             info.as_ref()
                 .filter(|info| info.is_ready())
@@ -59,12 +76,15 @@ impl Engines {
             ..DownloaderConfig::default()
         });
         let thumbnails = ThumbnailEngine::new(data_dir.join("thumbnails"))?;
-        Ok(Self {
-            tools,
-            storage,
-            youtube,
-            downloader,
-            thumbnails,
-        })
+        Ok((
+            Self {
+                tools,
+                storage,
+                youtube,
+                downloader,
+                thumbnails,
+            },
+            bundle,
+        ))
     }
 }

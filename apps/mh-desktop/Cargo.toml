@@ -17,6 +17,7 @@ async-channel.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 mh-downloader.workspace = true
+mh-router.workspace = true
 mh-storage.workspace = true
 mh-thumbnails.workspace = true
 mh-tools.workspace = true
