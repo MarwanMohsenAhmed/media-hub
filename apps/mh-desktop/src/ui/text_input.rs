@@ -12,7 +12,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 
-use crate::theme::{RADIUS_SM, SP_MD, SP_SM, TEXT_BASE, Theme};
+use crate::theme::{SP_LG, SP_SM, TEXT_BASE, Theme};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextInputEvent {
@@ -256,9 +256,9 @@ impl Render for TextInput {
                 }),
             )
             .w_full()
-            .px(px(SP_MD))
+            .px(px(SP_LG))
             .py(px(SP_SM))
-            .rounded(px(RADIUS_SM))
+            .rounded(px(999.))
             .bg(theme.input_bg)
             .border_1()
             .border_color(if focused { theme.accent } else { theme.border })

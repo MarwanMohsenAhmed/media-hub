@@ -20,6 +20,9 @@ pub const TEXT_BASE: f32 = 14.0;
 pub const TEXT_LG: f32 = 16.0;
 pub const TEXT_XL: f32 = 20.0;
 
+/// Brand gradient end (amber) paired with the coral accent.
+pub const ACCENT_END: u32 = 0xff8a00;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
     Dark,
@@ -62,14 +65,14 @@ impl Theme {
     pub fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
-            canvas_bg: rgb(0x0f1115),
+            canvas_bg: rgb(0x0b0d10),
             surface_bg: rgb(0x161a21),
             card_bg: rgb(0x1c212b),
             card_hover_bg: rgb(0x252c38),
             input_bg: rgb(0x12161d),
             border: rgb(0x2c3442),
-            accent: rgb(0x3b82f6),
-            accent_hover: rgb(0x60a5fa),
+            accent: rgb(0xff4d2e),
+            accent_hover: rgb(0xff6a4d),
             accent_text: rgb(0xffffff),
             status_active: rgb(0x22c55e),
             status_warning: rgb(0xf59e0b),
@@ -91,8 +94,8 @@ impl Theme {
             card_hover_bg: rgb(0xeef2f7),
             input_bg: rgb(0xffffff),
             border: rgb(0xd4dce6),
-            accent: rgb(0x2563eb),
-            accent_hover: rgb(0x1d4ed8),
+            accent: rgb(0xe63e1e),
+            accent_hover: rgb(0xff4d2e),
             accent_text: rgb(0xffffff),
             status_active: rgb(0x15803d),
             status_warning: rgb(0xb45309),

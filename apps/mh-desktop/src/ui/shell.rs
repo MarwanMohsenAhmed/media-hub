@@ -127,6 +127,108 @@ impl AppShell {
         .detach();
     }
 
+    fn render_stage(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let categories = [
+            "Trending",
+            "Music",
+            "Gaming",
+            "Tech",
+            "News",
+            "Sports",
+            "Education",
+        ];
+        let mut chips = div().flex().flex_wrap().gap(px(SP_SM));
+        for (index, label) in categories.iter().enumerate() {
+            chips = chips.child(
+                div()
+                    .px(px(SP_MD))
+                    .py(px(SP_SM))
+                    .rounded(px(999.))
+                    .text_size(px(TEXT_BASE))
+                    .when(index == 0, |el| {
+                        el.bg(crate::ui::components::topbar::brand_gradient(theme))
+                            .text_color(theme.accent_text)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .when(index != 0, |el| {
+                        el.bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_color(theme.text_secondary)
+                    })
+                    .child(*label),
+            );
+        }
+        let mut cards = div().flex().flex_wrap().gap(px(SP_LG));
+        for _ in 0..6 {
+            cards = cards.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SP_SM))
+                    .w(px(300.))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(169.))
+                            .rounded(px(crate::theme::RADIUS_MD))
+                            .bg(theme.thumb_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(crate::ui::icons::icon(
+                                crate::ui::icons::Icon::Play,
+                                36.,
+                                theme.text_muted,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .h(px(14.))
+                            .w(px(260.))
+                            .rounded(px(7.))
+                            .bg(theme.card_hover_bg),
+                    )
+                    .child(
+                        div()
+                            .h(px(12.))
+                            .w(px(160.))
+                            .rounded(px(6.))
+                            .bg(theme.card_bg),
+                    ),
+            );
+        }
+        let _ = cx;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(SP_LG))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SP_SM))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_XL))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(self.stage_label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_LG))
+                            .text_color(theme.text_muted)
+                            .child(
+                                "Real content lands here in Phases 9-11, on this design language.",
+                            ),
+                    ),
+            )
+            .child(chips)
+            .child(cards)
+    }
+
     fn stage_label(&self) -> String {
         match &self.state.route {
             Route::Home => "Home feed arrives in Phase 9.".to_string(),
@@ -239,17 +341,7 @@ impl Render for AppShell {
                         .flex_1()
                         .overflow_y_scroll()
                         .p(px(SP_LG))
-                        .child(
-                            div()
-                                .text_size(px(TEXT_XL))
-                                .child(self.stage_label()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(TEXT_LG))
-                                .text_color(theme.text_muted)
-                                .child("Phase 8 shell: navigation, omni-bar, and live download state are wired."),
-                        ),
+                        .child(self.render_stage(theme, cx)),
                 ),
         );
         if let Some(toast) = self.state.toast.clone() {

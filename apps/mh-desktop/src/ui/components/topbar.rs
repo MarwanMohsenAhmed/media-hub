@@ -1,12 +1,26 @@
-//! 56px top bar: sidebar toggle, brand home button, smart
-//! omni-bar with Go, and Refresh.
+//! 60px top bar: sidebar toggle, gradient brand mark, centered
+//! pill omni-bar with Go, and Refresh. One icon style throughout.
 
-use gpui::{Context, Entity, div, prelude::*, px};
+use gpui::{
+    BoxShadow, Context, Entity, FontWeight, div, linear_color_stop, linear_gradient, prelude::*,
+    px, rgb,
+};
 
 use crate::state::Route;
-use crate::theme::{RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, Theme};
+use crate::theme::{
+    ACCENT_END, RADIUS_MD, RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, TEXT_LG, TEXT_SM, Theme,
+};
+use crate::ui::icons::{Icon, icon};
 use crate::ui::shell::AppShell;
 use crate::ui::text_input::TextInput;
+
+pub fn brand_gradient(theme: Theme) -> gpui::Background {
+    linear_gradient(
+        135.,
+        linear_color_stop(theme.accent, 0.),
+        linear_color_stop(rgb(ACCENT_END), 1.),
+    )
+}
 
 pub fn render_topbar(
     omnibar: Entity<TextInput>,
@@ -16,8 +30,8 @@ pub fn render_topbar(
     div()
         .flex()
         .items_center()
-        .gap(px(SP_MD))
-        .h(px(56.))
+        .gap(px(SP_LG))
+        .h(px(60.))
         .px(px(SP_LG))
         .bg(theme.surface_bg)
         .border_b_1()
@@ -25,56 +39,106 @@ pub fn render_topbar(
         .child(
             div()
                 .id("toggle-sidebar")
-                .px(px(SP_SM))
-                .py(px(SP_SM))
+                .p(px(SP_SM))
                 .rounded(px(RADIUS_SM))
                 .cursor_pointer()
                 .hover(|el| el.bg(theme.card_hover_bg))
                 .on_click(cx.listener(|shell, _event, _window, cx| {
                     shell.toggle_sidebar(cx);
                 }))
-                .child("☰"),
+                .child(icon(Icon::Menu, 20., theme.text_secondary)),
         )
         .child(
             div()
                 .id("brand-home")
-                .text_size(px(TEXT_LG))
-                .text_color(theme.text_primary)
+                .flex()
+                .items_center()
+                .gap(px(SP_MD))
                 .cursor_pointer()
                 .on_click(cx.listener(|shell, _event, _window, cx| {
                     shell.navigate(Route::Home, cx);
                 }))
-                .child("MediaHub v3"),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(34.))
+                        .h(px(34.))
+                        .rounded(px(RADIUS_MD))
+                        .bg(brand_gradient(theme))
+                        .shadow(vec![
+                            BoxShadow::new(px(0.), px(4.), theme.accent.alpha(0.35).into())
+                                .blur_radius(px(12.)),
+                        ])
+                        .child(icon(Icon::Play, 18., theme.accent_text)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(TEXT_LG))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.text_primary)
+                                .child("MediaHub"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .text_color(theme.text_muted)
+                                .child("Watch · Download · Keep"),
+                        ),
+                ),
         )
-        .child(div().flex_1().child(omnibar))
         .child(
-            div()
-                .id("omnibar-go")
-                .px(px(SP_LG))
-                .py(px(SP_SM))
-                .rounded(px(RADIUS_SM))
-                .bg(theme.accent)
-                .text_color(theme.accent_text)
-                .text_size(px(TEXT_BASE))
-                .cursor_pointer()
-                .hover(|el| el.bg(theme.accent_hover))
-                .on_click(cx.listener(|shell, _event, _window, cx| {
-                    shell.submit_omnibar(cx);
-                }))
-                .child("Go"),
+            div().flex_1().flex().justify_center().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SP_SM))
+                    .w(px(640.))
+                    .max_w_full()
+                    .child(icon(Icon::Search, 18., theme.text_muted))
+                    .child(div().flex_1().child(omnibar))
+                    .child(
+                        div()
+                            .id("omnibar-go")
+                            .px(px(SP_LG))
+                            .py(px(SP_MD))
+                            .rounded(px(999.))
+                            .bg(brand_gradient(theme))
+                            .text_color(theme.accent_text)
+                            .text_size(px(TEXT_BASE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(|el| el.opacity(0.9))
+                            .active(|el| el.opacity(0.8))
+                            .on_click(cx.listener(|shell, _event, _window, cx| {
+                                shell.submit_omnibar(cx);
+                            }))
+                            .child("Go"),
+                    ),
+            ),
         )
         .child(
             div()
                 .id("refresh")
+                .flex()
+                .items_center()
+                .gap(px(SP_SM))
                 .px(px(SP_MD))
                 .py(px(SP_SM))
-                .rounded(px(RADIUS_SM))
+                .rounded(px(999.))
                 .text_color(theme.text_secondary)
+                .text_size(px(TEXT_BASE))
                 .cursor_pointer()
                 .hover(|el| el.bg(theme.card_hover_bg))
                 .on_click(cx.listener(|shell, _event, _window, cx| {
                     shell.refresh(cx);
                 }))
+                .child(icon(Icon::Refresh, 18., theme.text_secondary))
                 .child("Refresh"),
         )
 }

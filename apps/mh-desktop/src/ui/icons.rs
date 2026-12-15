@@ -1,0 +1,126 @@
+//! Unified stroke icon set drawn on GPUI canvas: one style, one
+//! stroke width, one grid for every icon in the app. No emoji or
+//! text glyphs anywhere in the chrome.
+
+use gpui::{Bounds, PathBuilder, Pixels, Rgba, Styled, canvas, point, px};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Menu,
+    Home,
+    Download,
+    Library,
+    Settings,
+    Refresh,
+    Search,
+    Play,
+}
+
+type Pt = (f32, f32);
+
+fn lines(icon: Icon) -> Vec<Vec<Pt>> {
+    match icon {
+        Icon::Menu => vec![
+            vec![(3., 6.), (17., 6.)],
+            vec![(3., 10.), (17., 10.)],
+            vec![(3., 14.), (17., 14.)],
+        ],
+        Icon::Home => vec![
+            vec![(3., 10.), (10., 3.), (17., 10.)],
+            vec![(5., 8.5), (5., 17.), (15., 17.), (15., 8.5)],
+        ],
+        Icon::Download => vec![
+            vec![(10., 3.), (10., 13.)],
+            vec![(5.5, 9.), (10., 13.5), (14.5, 9.)],
+            vec![(3.5, 16.5), (16.5, 16.5)],
+        ],
+        Icon::Library => vec![
+            vec![(3.5, 3.5), (9., 3.5), (9., 9.), (3.5, 9.), (3.5, 3.5)],
+            vec![(11., 3.5), (16.5, 3.5), (16.5, 9.), (11., 9.), (11., 3.5)],
+            vec![(3.5, 11.), (9., 11.), (9., 16.5), (3.5, 16.5), (3.5, 11.)],
+            vec![
+                (11., 11.),
+                (16.5, 11.),
+                (16.5, 16.5),
+                (11., 16.5),
+                (11., 11.),
+            ],
+        ],
+        Icon::Settings => vec![
+            vec![(10., 3.), (10., 5.5)],
+            vec![(10., 14.5), (10., 17.)],
+            vec![(3., 10.), (5.5, 10.)],
+            vec![(14.5, 10.), (17., 10.)],
+            vec![(5., 5.), (6.8, 6.8)],
+            vec![(13.2, 13.2), (15., 15.)],
+            vec![(15., 5.), (13.2, 6.8)],
+            vec![(6.8, 13.2), (5., 15.)],
+        ],
+        Icon::Refresh => vec![
+            vec![(16.5, 7.), (16.5, 3.5), (13., 3.5)],
+            vec![
+                (16.5, 7.),
+                (13.5, 4.5),
+                (10., 3.5),
+                (6., 5.),
+                (4., 8.),
+                (4.5, 12.),
+                (7., 15.5),
+                (11., 16.5),
+                (14.5, 15.),
+                (16.5, 12.),
+            ],
+        ],
+        Icon::Search => vec![vec![(14.5, 14.5), (17.5, 17.5)]],
+        Icon::Play => vec![vec![(7., 4.5), (16., 10.), (7., 15.5), (7., 4.5)]],
+    }
+}
+
+fn circles(icon: Icon) -> Vec<(f32, f32, f32)> {
+    match icon {
+        Icon::Settings => vec![(10., 10., 3.2)],
+        Icon::Search => vec![(9., 9., 5.5)],
+        _ => Vec::new(),
+    }
+}
+
+/// Render `icon` at `size` px in `color`, stroke width scaled to
+/// the 20-unit design grid.
+pub fn icon(icon: Icon, size: f32, color: Rgba) -> impl gpui::IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window, _| {
+            let scale = size / 20.0;
+            let origin = bounds.origin;
+            let to_point = |(x, y): Pt| point(origin.x + px(x * scale), origin.y + px(y * scale));
+            let mut builder = PathBuilder::stroke(px(1.8 * scale));
+            for line in lines(icon) {
+                for (index, pt) in line.into_iter().enumerate() {
+                    if index == 0 {
+                        builder.move_to(to_point(pt));
+                    } else {
+                        builder.line_to(to_point(pt));
+                    }
+                }
+            }
+            for (cx, cy, r) in circles(icon) {
+                let steps = 24;
+                for step in 0..=steps {
+                    let angle = step as f32 / steps as f32 * std::f32::consts::TAU;
+                    let pt = (cx + r * angle.cos(), cy + r * angle.sin());
+                    if step == 0 {
+                        builder.move_to(to_point(pt));
+                    } else {
+                        builder.line_to(to_point(pt));
+                    }
+                }
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(size))
+    .h(px(size))
+    .flex_none()
+}
