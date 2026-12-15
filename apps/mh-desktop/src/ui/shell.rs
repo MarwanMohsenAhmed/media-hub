@@ -433,6 +433,34 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn clear_watch_history(&mut self, cx: &mut Context<Self>) {
+        self.state.history.clear();
+        let storage = Engines::global(cx).storage.clone();
+        TokioBridge::spawn_detached(cx, async move {
+            let _ = storage.clear_history().await;
+        });
+        self.state.toast = Some(Toast {
+            kind: ToastKind::Success,
+            message: Strings::global(cx).history_cleared.to_string(),
+        });
+        cx.notify();
+    }
+
+    pub fn unsubscribe_channel(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        self.state
+            .subscriptions
+            .retain(|sub| sub.channel_id != channel_id);
+        let storage = Engines::global(cx).storage.clone();
+        TokioBridge::spawn_detached(cx, async move {
+            let _ = storage.remove_subscription(&channel_id).await;
+        });
+        self.state.toast = Some(Toast {
+            kind: ToastKind::Success,
+            message: Strings::global(cx).unsubscribed.to_string(),
+        });
+        cx.notify();
+    }
+
     pub fn toggle_subscription(
         &mut self,
         channel_id: String,
@@ -503,6 +531,7 @@ impl AppShell {
             Route::Playlist { .. } => crate::ui::views::playlist::render(self, cx),
             Route::Watch { .. } => crate::ui::views::watch::render_watch(self, cx),
             Route::Downloads => crate::ui::views::downloads::render(self, cx),
+            Route::Library => crate::ui::views::library::render(self, cx),
             Route::ExternalUrl { url } => {
                 let url = url.clone();
                 crate::ui::views::watch::render_external(self, &url, cx)

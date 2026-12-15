@@ -116,7 +116,16 @@ pub fn render(
                     div()
                         .text_size(px(TEXT_SM))
                         .text_color(theme.text_muted)
-                        .child(format!("{} · {}", card.views_text, card.published_text)),
+                        .child(
+                            match (card.views_text.is_empty(), card.published_text.is_empty()) {
+                                (true, true) => String::new(),
+                                (false, true) => card.views_text.clone(),
+                                (true, false) => card.published_text.clone(),
+                                (false, false) => {
+                                    format!("{} \u{b7} {}", card.views_text, card.published_text)
+                                }
+                            },
+                        ),
                 )
                 .child(
                     div()

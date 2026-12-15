@@ -4,6 +4,7 @@
 pub mod channel;
 pub mod downloads;
 pub mod home;
+pub mod library;
 pub mod playlist;
 pub mod search;
 pub mod watch;

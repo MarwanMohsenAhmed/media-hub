@@ -86,6 +86,15 @@ pub struct Strings {
     pub play: &'static str,
     pub open_folder: &'static str,
     pub remove: &'static str,
+    pub library_title: &'static str,
+    pub tab_history: &'static str,
+    pub tab_subscriptions: &'static str,
+    pub clear_history: &'static str,
+    pub history_empty: &'static str,
+    pub subscriptions_empty: &'static str,
+    pub unsubscribe: &'static str,
+    pub history_cleared: &'static str,
+    pub unsubscribed: &'static str,
 }
 
 impl Global for Strings {}
@@ -159,6 +168,15 @@ impl Strings {
             play: "Play",
             open_folder: "Folder",
             remove: "Remove",
+            library_title: "Library",
+            tab_history: "Watch History",
+            tab_subscriptions: "Subscriptions",
+            clear_history: "Clear History",
+            history_empty: "No watch history yet. Videos you open will appear here.",
+            subscriptions_empty: "No subscriptions yet. Subscribe to a channel and it will appear here.",
+            unsubscribe: "Unsubscribe",
+            history_cleared: "Watch history cleared.",
+            unsubscribed: "Unsubscribed.",
             categories: [
                 "Trending",
                 "Music",
