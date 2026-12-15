@@ -8,7 +8,7 @@ use mh_downloader::types::{DownloadJob, DownloadRequest, QualityPreset};
 use mh_router::RouteIntent;
 use mh_storage::now_epoch;
 use mh_storage::types::StoredDownload;
-use mh_storage::types::StoredSubscription;
+use mh_storage::types::{StoredHistoryItem, StoredSubscription};
 use mh_youtube::{FeedCategory, SearchFilter, VideoCard};
 
 use crate::bridge::TokioBridge;
@@ -81,6 +81,8 @@ impl AppShell {
             }
             Route::Channel { channel_ref } => self.open_channel(channel_ref, cx),
             Route::Playlist { playlist_id } => self.open_playlist(playlist_id, cx),
+            Route::Watch { video_id } => self.open_watch(video_id, cx),
+            Route::ExternalUrl { url } => self.open_external_url(url, cx),
             _ => {
                 self.state.toast = Some(Toast {
                     kind: ToastKind::Info,
@@ -101,9 +103,7 @@ impl AppShell {
             RouteIntent::YouTubeVideo { video_id, .. } => self.open_watch(video_id, cx),
             RouteIntent::YouTubePlaylist { playlist_id, .. } => self.open_playlist(playlist_id, cx),
             RouteIntent::YouTubeChannel { channel_ref, .. } => self.open_channel(channel_ref, cx),
-            RouteIntent::ExternalMediaUrl { url, .. } => {
-                self.navigate(Route::ExternalUrl { url }, cx)
-            }
+            RouteIntent::ExternalMediaUrl { url, .. } => self.open_external_url(url, cx),
             RouteIntent::SearchQuery(query) => self.run_search(query, SearchFilter::All, cx),
             RouteIntent::Empty => {}
         }
@@ -285,8 +285,77 @@ impl AppShell {
     }
 
     pub fn open_watch(&mut self, video_id: String, cx: &mut Context<Self>) {
-        // Full watch metadata fetch is wired in Phase 10.
-        self.navigate(Route::Watch { video_id }, cx);
+        self.cancel_active_fetch();
+        self.state.route = Route::Watch {
+            video_id: video_id.clone(),
+        };
+        self.state.watch = LoadState::Loading;
+        self.state.probe = LoadState::Idle;
+        self.state.watch_desc_expanded = false;
+        let youtube = Engines::global(cx).youtube.clone();
+        self.active_fetch = Some(TokioBridge::spawn_abortable(
+            cx,
+            async move { youtube.get_video_info(&video_id).await },
+            |shell, result, cx| {
+                match result {
+                    Ok(info) => {
+                        let entry = StoredHistoryItem {
+                            video_id: info.card.id.clone(),
+                            title: info.card.title.clone(),
+                            channel_name: info.card.channel_name.clone(),
+                            channel_id: info.card.channel_id.clone(),
+                            thumbnail_url: info.card.thumbnail_url.clone(),
+                            duration_secs: info.card.duration_secs,
+                            source_url: info.card.watch_url.clone(),
+                            watched_at: now_epoch(),
+                        };
+                        shell
+                            .state
+                            .history
+                            .retain(|item| item.video_id != entry.video_id);
+                        shell.state.history.insert(0, entry.clone());
+                        let storage = Engines::global(cx).storage.clone();
+                        TokioBridge::spawn_detached(cx, async move {
+                            let _ = storage.record_history(&entry).await;
+                        });
+                        shell.state.watch = LoadState::Ready(info);
+                    }
+                    Err(error) => {
+                        shell.state.watch = LoadState::Error(error.to_string());
+                        shell.toast_error(cx);
+                    }
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    pub fn open_external_url(&mut self, url: String, cx: &mut Context<Self>) {
+        self.cancel_active_fetch();
+        self.state.route = Route::ExternalUrl { url: url.clone() };
+        self.probe_formats_for_url(url, cx);
+    }
+
+    pub fn probe_formats_for_url(&mut self, url: String, cx: &mut Context<Self>) {
+        self.cancel_active_fetch();
+        self.state.probe = LoadState::Loading;
+        let downloader = Engines::global(cx).downloader.clone();
+        self.active_fetch = Some(TokioBridge::spawn_abortable(
+            cx,
+            async move { downloader.probe(&url).await },
+            |shell, result, cx| {
+                match result {
+                    Ok(media) => shell.state.probe = LoadState::Ready(media),
+                    Err(error) => {
+                        shell.state.probe = LoadState::Error(error.to_string());
+                        shell.toast_error(cx);
+                    }
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
     }
 
     pub fn start_quick_download(
@@ -396,11 +465,16 @@ impl AppShell {
     }
 
     fn render_stage(&mut self, theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        match self.state.route {
+        match self.state.route.clone() {
             Route::Home => crate::ui::views::home::render(self, cx),
             Route::Search { .. } => crate::ui::views::search::render(self, cx),
             Route::Channel { .. } => crate::ui::views::channel::render(self, cx),
             Route::Playlist { .. } => crate::ui::views::playlist::render(self, cx),
+            Route::Watch { .. } => crate::ui::views::watch::render_watch(self, cx),
+            Route::ExternalUrl { url } => {
+                let url = url.clone();
+                crate::ui::views::watch::render_external(self, &url, cx)
+            }
             _ => {
                 let strings = *Strings::global(cx);
                 div()
@@ -567,4 +641,10 @@ impl Render for AppShell {
         }
         root
     }
+}
+
+/// Open a URL or file path with the operating system's default
+/// handler (browser for links, player/file manager for paths).
+pub fn open_external_in_os(target: &str) {
+    let _ = open::that(target);
 }

@@ -3502,6 +3502,7 @@ dependencies = [
  "mh-thumbnails",
  "mh-tools",
  "mh-youtube",
+ "open",
  "tokio",
 ]
 

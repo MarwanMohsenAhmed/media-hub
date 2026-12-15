@@ -58,7 +58,5 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
-# Engine pins are consumed by apps in later phases. Drop this
-# allow once every pin has a real consumer.
+
 [workspace.lints.cargo]
-unused_workspace_dependencies = "allow"

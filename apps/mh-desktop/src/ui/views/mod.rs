@@ -5,6 +5,7 @@ pub mod channel;
 pub mod home;
 pub mod playlist;
 pub mod search;
+pub mod watch;
 
 use gpui::{AnyElement, div, prelude::*, px};
 

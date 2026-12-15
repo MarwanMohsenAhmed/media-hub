@@ -54,6 +54,17 @@ pub struct Strings {
     pub download_all: &'static str,
     pub no_results: &'static str,
     pub search_filters: [&'static str; 4],
+    pub loading_video: &'static str,
+    pub watch_in_browser: &'static str,
+    pub inspect_formats: &'static str,
+    pub probing_formats: &'static str,
+    pub related_videos: &'static str,
+    pub description: &'static str,
+    pub show_more: &'static str,
+    pub show_less: &'static str,
+    pub inspecting_url: &'static str,
+    pub try_direct_download: &'static str,
+    pub exact_formats: &'static str,
 }
 
 impl Global for Strings {}
@@ -95,6 +106,17 @@ impl Strings {
             download_all: "Download All",
             no_results: "No results. Try a different search.",
             search_filters: ["All", "Videos", "Channels", "Playlists"],
+            loading_video: "Loading video...",
+            watch_in_browser: "Watch in Browser",
+            inspect_formats: "Inspect Exact Formats (yt-dlp)",
+            probing_formats: "Probing exact formats with yt-dlp...",
+            related_videos: "Related Videos",
+            description: "Description",
+            show_more: "Show more",
+            show_less: "Show less",
+            inspecting_url: "Inspecting link with yt-dlp...",
+            try_direct_download: "Try Direct Download Anyway",
+            exact_formats: "Exact formats",
             categories: [
                 "Trending",
                 "Music",
@@ -115,6 +137,15 @@ impl Strings {
     // order can change per language.
     pub fn results_for(&self, query: &str) -> String {
         format!("Results for \u{201c}{query}\u{201d}")
+    }
+    pub fn download_preset(&self, label: &str) -> String {
+        format!("Download {label}")
+    }
+    pub fn subscribers(&self, count: &str) -> String {
+        format!("{count} subscribers")
+    }
+    pub fn likes(&self, count: &str) -> String {
+        format!("{count} likes")
     }
     pub fn videos_count(&self, count: usize) -> String {
         format!("{count} videos")
