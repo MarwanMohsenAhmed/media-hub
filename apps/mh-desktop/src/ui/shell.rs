@@ -654,11 +654,15 @@ impl AppShell {
         .detach();
         TokioBridge::spawn_for_entity(
             cx,
-            async move { engines.tools.install_or_update(kind, Some(sender)).await },
+            async move { engines.tools.ensure_tool(kind, Some(sender)).await },
             move |shell, result, cx| {
                 shell.state.tool_installs.remove(&kind);
                 let strings = *Strings::global(cx);
                 shell.state.toast = Some(match result {
+                    Ok(mh_tools::EnsureOutcome::AlreadyReady(_)) => Toast {
+                        kind: ToastKind::Success,
+                        message: strings.tool_up_to_date.to_string(),
+                    },
                     Ok(_) => Toast {
                         kind: ToastKind::Success,
                         message: strings.tool_installed.to_string(),

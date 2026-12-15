@@ -132,6 +132,7 @@ pub struct Strings {
     pub settings_saved: &'static str,
     pub tool_installed: &'static str,
     pub tool_install_failed: &'static str,
+    pub tool_up_to_date: &'static str,
     pub is_arabic: bool,
 }
 
@@ -246,6 +247,7 @@ impl Strings {
             settings_saved: "Settings saved.",
             tool_installed: "Tool installed and ready.",
             tool_install_failed: "Could not install the tool. Check your connection.",
+            tool_up_to_date: "Already up to date. Nothing to download.",
             is_arabic: false,
             categories: [
                 "Trending",
@@ -359,6 +361,7 @@ impl Strings {
             settings_saved: "تم حفظ الإعدادات.",
             tool_installed: "تم تثبيت الأداة وهي جاهزة.",
             tool_install_failed: "تعذر تثبيت الأداة. تحقق من الاتصال.",
+            tool_up_to_date: "محدّثة بالفعل. لا حاجة للتحميل.",
             search_filters: ["الكل", "فيديوهات", "قنوات", "قوائم تشغيل"],
             categories: [
                 "الرائج",
@@ -474,6 +477,7 @@ impl Strings {
             self.settings_saved,
             self.tool_installed,
             self.tool_install_failed,
+            self.tool_up_to_date,
         ];
         values.extend(self.categories);
         values.extend(self.search_filters);

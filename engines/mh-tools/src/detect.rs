@@ -101,10 +101,23 @@ async fn probe_version(path: &Path, kind: ToolKind) -> Option<String> {
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x0800_0000);
 
-    let output = timeout(Duration::from_secs(4), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+    // A slow first probe (cold disk, busy CPU, antivirus scan on
+    // Windows) must not mark a present tool missing: on timeout
+    // only, retry once with a generous budget. A real failure
+    // (non-zero exit, spawn error) is not retried.
+    let output = match timeout(Duration::from_secs(4), cmd.output()).await {
+        Ok(result) => result.ok()?,
+        Err(_elapsed) => {
+            let mut retry = Command::new(path);
+            retry.arg(arg);
+            #[cfg(target_os = "windows")]
+            retry.creation_flags(0x0800_0000);
+            timeout(Duration::from_secs(15), retry.output())
+                .await
+                .ok()?
+                .ok()?
+        }
+    };
     if !output.status.success() {
         return None;
     }

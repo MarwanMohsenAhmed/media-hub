@@ -191,10 +191,11 @@ async fn setup() -> Result<()> {
                 }
             }
         });
-        let info = manager
-            .install_or_update(kind, Some(sender))
+        let outcome = manager
+            .ensure_tool(kind, Some(sender))
             .await
             .with_context(|| format!("installing {}", kind.display_name()))?;
+        let info = outcome.info().clone();
         let _ = printer.await;
         println!(
             "{} ready{}",

@@ -133,6 +133,25 @@ pub struct InstallProgress {
     pub done: bool,
 }
 
+/// Outcome of [`ToolManager::ensure_tool`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnsureOutcome {
+    /// Already present and current; nothing was downloaded.
+    AlreadyReady(ToolInfo),
+    /// Was missing everywhere; installed into the managed bin.
+    Installed(ToolInfo),
+    /// Was present but outdated; patched/updated in place.
+    Updated(ToolInfo),
+}
+
+impl EnsureOutcome {
+    pub fn info(&self) -> &ToolInfo {
+        match self {
+            Self::AlreadyReady(info) | Self::Installed(info) | Self::Updated(info) => info,
+        }
+    }
+}
+
 /// Owns the managed bin directory and answers toolchain questions.
 #[derive(Debug, Clone)]
 pub struct ToolManager {
@@ -184,6 +203,120 @@ impl ToolManager {
         install::install_tool(&self.bin_dir, kind, progress).await?;
         Ok(detect::inspect_tool(&self.bin_dir, kind).await)
     }
+
+    /// Make sure a tool is present and current, downloading only
+    /// when genuinely needed:
+    /// 1. Inspect first — managed bin, then PATH, then common
+    ///    user-local directories (fallback search).
+    /// 2. If ready, compare against the latest upstream release
+    ///    where that is knowable (yt-dlp, Deno). Current or
+    ///    unknowable (offline, FFmpeg rolling builds) means no
+    ///    download at all.
+    /// 3. If outdated, patch in place when the managed copy
+    ///    supports self-update (yt-dlp `-U`, `deno upgrade`),
+    ///    otherwise install the managed copy.
+    /// 4. Only a tool missing everywhere is downloaded fresh.
+    pub async fn ensure_tool(
+        &self,
+        kind: ToolKind,
+        progress: Option<Sender<InstallProgress>>,
+    ) -> Result<EnsureOutcome, ToolError> {
+        let current = detect::inspect_tool(&self.bin_dir, kind).await;
+        if !current.is_ready() {
+            let info = self.install_or_update(kind, progress).await?;
+            return Ok(EnsureOutcome::Installed(info));
+        }
+        let Some(latest) = latest_version(kind).await else {
+            return Ok(EnsureOutcome::AlreadyReady(current));
+        };
+        let installed = current.version.clone().unwrap_or_default();
+        if !version_is_older(&installed, &latest) {
+            return Ok(EnsureOutcome::AlreadyReady(current));
+        }
+        // Outdated: patch the managed copy in place when possible.
+        if current.is_managed
+            && let Some(path) = &current.path
+            && self_update(kind, path).await
+        {
+            let info = detect::inspect_tool(&self.bin_dir, kind).await;
+            if info.is_ready() {
+                return Ok(EnsureOutcome::Updated(info));
+            }
+        }
+        let info = self.install_or_update(kind, progress).await?;
+        Ok(EnsureOutcome::Updated(info))
+    }
+}
+
+/// Latest upstream version for tools with a knowable release
+/// stream. FFmpeg builds are rolling and version strings vary by
+/// builder, so a ready FFmpeg is treated as current. Any network
+/// failure returns None, which callers treat as "do not download".
+async fn latest_version(kind: ToolKind) -> Option<String> {
+    let repo = match kind {
+        ToolKind::YtDlp => "yt-dlp/yt-dlp",
+        ToolKind::Deno => "denoland/deno",
+        ToolKind::Ffmpeg => return None,
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .user_agent("MediaHub/3.0 (ToolManager)")
+        .build()
+        .ok()?;
+    let body = client
+        .get(format!(
+            "https://api.github.com/repos/{repo}/releases/latest"
+        ))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    // Minimal tag extraction; a full JSON dependency is not
+    // warranted for one field.
+    let marker = "\"tag_name\": \"";
+    let start = body.find(marker)? + marker.len();
+    let tag = body[start..].split('"').next()?;
+    Some(tag.trim_start_matches('v').to_string())
+}
+
+/// Numeric dotted-version comparison; non-numeric suffixes are
+/// ignored per component.
+fn version_is_older(installed: &str, latest: &str) -> bool {
+    let parse = |value: &str| -> Vec<u64> {
+        value
+            .split('.')
+            .map(|part| {
+                part.chars()
+                    .take_while(|ch| ch.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .unwrap_or(0)
+            })
+            .collect()
+    };
+    parse(installed) < parse(latest)
+}
+
+/// Patch a managed copy in place via its own updater. Returns
+/// true only when the updater ran successfully.
+async fn self_update(kind: ToolKind, path: &std::path::Path) -> bool {
+    let arg = match kind {
+        ToolKind::YtDlp => "-U",
+        ToolKind::Deno => "upgrade",
+        ToolKind::Ffmpeg => return false,
+    };
+    let mut cmd = tokio::process::Command::new(path);
+    cmd.arg(arg);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x0800_0000);
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output()).await,
+        Ok(Ok(output)) if output.status.success()
+    )
 }
 
 /// Default directory for tools MediaHub manages itself, inside the
@@ -287,6 +420,14 @@ mod tests {
         assert!(!info.is_ready());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn version_comparison_is_numeric() {
+        assert!(version_is_older("2026.12.12", "2027.01.01"));
+        assert!(!version_is_older("2026.12.12", "2026.12.12"));
+        assert!(!version_is_older("2.9.9", "2.9.8"));
+        assert!(version_is_older("2.9.9", "2.10.0"));
     }
 
     #[test]
