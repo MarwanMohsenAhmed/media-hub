@@ -11,7 +11,7 @@ use serde::Deserialize;
 use tokio::process::Command;
 
 use crate::runner::{ProcessTreeGuard, kill_and_reap};
-use crate::types::{DownloadError, ProbedFormat, ProbedMedia};
+use crate::types::{DownloadError, DownloadOptions, ProbedFormat, ProbedMedia};
 
 /// Probe a URL with `yt-dlp -J`. Passes the deno runtime when
 /// available (YouTube increasingly requires a JS runtime), guards
@@ -22,6 +22,17 @@ pub async fn probe_url(
     ytdlp_path: &Path,
     deno_path: Option<&Path>,
     url: &str,
+) -> Result<ProbedMedia, DownloadError> {
+    probe_url_with_options(ytdlp_path, deno_path, url, &DownloadOptions::default()).await
+}
+
+/// Probe a URL with `yt-dlp -J`, applying optional auth/network
+/// settings (`cookies_file`, `cookies_from_browser`, `proxy`).
+pub async fn probe_url_with_options(
+    ytdlp_path: &Path,
+    deno_path: Option<&Path>,
+    url: &str,
+    options: &DownloadOptions,
 ) -> Result<ProbedMedia, DownloadError> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
@@ -39,6 +50,24 @@ pub async fn probe_url(
     if let Some(deno) = deno_path {
         cmd.arg("--js-runtimes")
             .arg(format!("deno:{}", deno.display()));
+    }
+    if let Some(cookies_file) = &options.cookies_file {
+        cmd.arg("--cookies").arg(cookies_file);
+    } else if let Some(browser) = options
+        .cookies_from_browser
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        cmd.arg("--cookies-from-browser").arg(browser);
+    }
+    if let Some(proxy) = options
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        cmd.arg("--proxy").arg(proxy);
     }
     cmd.arg("--").arg(url);
     cmd.env("PYTHONUTF8", "1")

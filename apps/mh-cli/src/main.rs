@@ -3,15 +3,17 @@
 //! only parses arguments, wires engine inputs together, and
 //! prints results.
 
-use std::io::Write;
+use std::collections::HashMap;
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use mh_downloader::DownloadEngine;
+use mh_downloader::runner::resolve_format_selector;
 use mh_downloader::types::{
-    DownloadJob, DownloadRequest, DownloaderConfig, JobStatus, QualityPreset, format_bytes,
-    format_speed,
+    DownloadJob, DownloadOptions, DownloadRequest, DownloaderConfig, JobStatus, QualityPreset,
+    SponsorBlockMode, format_bytes, format_speed,
 };
 use mh_router::RouteIntent;
 use mh_tools::{
@@ -22,7 +24,9 @@ use mh_youtube::{
     VideoCard, VideoInfo, YouTubeConfig, YouTubeEngine, format_duration,
 };
 
-const VALID_PRESETS: &str = "1080p, best, 720p, 480p, mp3, m4a";
+const VALID_PRESETS: &str = "1080p, best, 720p, 480p, mp3, m4a, opus, flac, wav";
+const VALID_AUDIO_FORMATS: &str = "mp3, m4a, opus, flac, wav";
+const VALID_SPONSORBLOCK: &str = "mark, remove";
 const VALID_CATEGORIES: &str = "trending, music, gaming, tech, news, sports, education";
 const VALID_SEARCH_TYPES: &str = "all, videos, channels, playlists";
 const VALID_BACKENDS: &str = "rustypipe, oxipipe";
@@ -110,6 +114,56 @@ enum ToolsAction {
     },
 }
 
+/// Optional explicit tool binary overrides for probe/download commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ToolOverrides {
+    ytdlp: Option<PathBuf>,
+    ffmpeg: Option<PathBuf>,
+    deno: Option<PathBuf>,
+}
+
+/// Shared options for `probe`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ProbeCliOpts {
+    json: bool,
+    video_only: bool,
+    audio_only: bool,
+    verbose: bool,
+    tools: ToolOverrides,
+    download_opts: DownloadOptions,
+}
+
+/// Shared options for `download`, `audio`, `batch`,
+/// `download-playlist`, and `download-channel`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DownloadCliOpts {
+    preset: Option<QualityPreset>,
+    output_dir: Option<PathBuf>,
+    concurrency: Option<usize>,
+    fragments: Option<u8>,
+    dry_run: bool,
+    json: bool,
+    quiet: bool,
+    no_progress: bool,
+    print_path: bool,
+    continue_on_error: bool,
+    subfolder: bool,
+    tools: ToolOverrides,
+    engine_opts: DownloadOptions,
+}
+
+/// Per-subcommand help topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelpTopic {
+    Download,
+    Audio,
+    Batch,
+    DownloadPlaylist,
+    DownloadChannel,
+    Probe,
+    Presets,
+}
+
 /// One parsed command-line action. Pure data so parsing and
 /// smart routing are unit-testable offline.
 #[derive(Debug, Clone, PartialEq)]
@@ -147,14 +201,36 @@ enum CliAction {
         country: Option<String>,
         lang: Option<String>,
     },
-    Probe(String),
-    Download {
+    Presets,
+    Probe {
         url: String,
+        opts: ProbeCliOpts,
+    },
+    Download {
+        urls: Vec<String>,
         preset: QualityPreset,
-        output_dir: Option<PathBuf>,
+        opts: DownloadCliOpts,
+    },
+    Batch {
+        source: String,
+        preset: QualityPreset,
+        opts: DownloadCliOpts,
+    },
+    DownloadPlaylist {
+        target: String,
+        preset: QualityPreset,
+        yt_opts: YouTubeOpts,
+        dl_opts: DownloadCliOpts,
+    },
+    DownloadChannel {
+        target: String,
+        preset: QualityPreset,
+        yt_opts: YouTubeOpts,
+        dl_opts: DownloadCliOpts,
     },
     Version,
     Help,
+    HelpTopic(HelpTopic),
 }
 
 fn parse_preset(alias: &str) -> Result<QualityPreset> {
@@ -165,7 +241,29 @@ fn parse_preset(alias: &str) -> Result<QualityPreset> {
         "480p" => Ok(QualityPreset::Video480p),
         "mp3" => Ok(QualityPreset::AudioMp3),
         "m4a" => Ok(QualityPreset::AudioM4a),
+        "opus" => Ok(QualityPreset::AudioOpus),
+        "flac" => Ok(QualityPreset::AudioFlac),
+        "wav" => Ok(QualityPreset::AudioWav),
         other => bail!("unknown preset '{other}'. Valid presets: {VALID_PRESETS}"),
+    }
+}
+
+fn parse_audio_format_preset(alias: &str) -> Result<QualityPreset> {
+    match alias.to_ascii_lowercase().as_str() {
+        "mp3" => Ok(QualityPreset::AudioMp3),
+        "m4a" => Ok(QualityPreset::AudioM4a),
+        "opus" => Ok(QualityPreset::AudioOpus),
+        "flac" => Ok(QualityPreset::AudioFlac),
+        "wav" => Ok(QualityPreset::AudioWav),
+        other => bail!("unknown audio format '{other}'. Valid formats: {VALID_AUDIO_FORMATS}"),
+    }
+}
+
+fn parse_sponsorblock(raw: &str) -> Result<SponsorBlockMode> {
+    match raw.to_ascii_lowercase().as_str() {
+        "mark" => Ok(SponsorBlockMode::Mark),
+        "remove" => Ok(SponsorBlockMode::Remove),
+        other => bail!("unknown sponsorblock mode '{other}'. Valid modes: {VALID_SPONSORBLOCK}"),
     }
 }
 
@@ -480,37 +578,355 @@ fn parse_yt_check_args(args: &[String]) -> Result<CliAction> {
     Ok(CliAction::YtCheck { country, lang })
 }
 
-/// Extract `-o`/`--output <dir>` options and remaining positional
-/// tokens from a slice of download arguments.
-fn extract_download_options(args: &[String]) -> Result<(Vec<String>, Option<PathBuf>)> {
+fn parse_concurrency_value(raw: &str) -> Result<usize> {
+    let value = raw
+        .parse::<usize>()
+        .with_context(|| format!("invalid concurrency '{raw}' (expected 1..=8)"))?;
+    if !(1..=8).contains(&value) {
+        bail!("invalid concurrency '{raw}' (expected 1..=8)");
+    }
+    Ok(value)
+}
+
+fn parse_fragments_value(raw: &str) -> Result<u8> {
+    let value = raw
+        .parse::<u8>()
+        .with_context(|| format!("invalid fragments '{raw}' (expected 1..=16)"))?;
+    if !(1..=16).contains(&value) {
+        bail!("invalid fragments '{raw}' (expected 1..=16)");
+    }
+    Ok(value)
+}
+
+fn parse_flag_or_eq<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    short: Option<&str>,
+    long: &str,
+) -> Result<Option<&'a str>> {
+    let arg = &args[*index];
+    if short.is_some_and(|s| arg == s) || arg == long {
+        let val = take_flag_value(args, index, arg)?;
+        return Ok(Some(val));
+    }
+    let prefix = format!("{long}=");
+    if let Some(val) = arg.strip_prefix(&prefix) {
+        if val.trim().is_empty() {
+            bail!("missing value after {prefix}");
+        }
+        *index += 1;
+        return Ok(Some(val));
+    }
+    Ok(None)
+}
+
+/// Extract all Phase A + Phase B download flags and remaining
+/// positional tokens. If `allow_yt_opts` is true, also parses
+/// `YouTubeOpts` flags for `download-playlist` / `download-channel`.
+fn extract_download_options(
+    args: &[String],
+    allow_yt_opts: bool,
+) -> Result<(Vec<String>, DownloadCliOpts, YouTubeOpts, bool)> {
     let mut positional = Vec::new();
-    let mut output_dir: Option<PathBuf> = None;
+    let mut opts = DownloadCliOpts::default();
+    let mut yt_opts = YouTubeOpts::default();
+    let mut saw_help = false;
     let mut index = 0;
 
     while index < args.len() {
         let arg = &args[index];
-        if arg == "-o" || arg == "--output" {
-            let Some(dir) = args.get(index + 1) else {
-                bail!("missing directory after {arg}");
-            };
-            if dir.trim().is_empty() {
-                bail!("missing directory after {arg}");
-            }
-            output_dir = Some(PathBuf::from(dir));
-            index += 2;
-        } else if let Some(dir) = arg.strip_prefix("--output=") {
-            if dir.trim().is_empty() {
-                bail!("missing directory after --output=");
-            }
-            output_dir = Some(PathBuf::from(dir));
+        if arg == "--help" || arg == "-h" {
+            saw_help = true;
             index += 1;
+        } else if let Some(dir) = parse_flag_or_eq(args, &mut index, Some("-o"), "--output")? {
+            if dir.trim().is_empty() {
+                bail!("missing directory after --output");
+            }
+            opts.output_dir = Some(PathBuf::from(dir));
+        } else if let Some(fmt) = parse_flag_or_eq(args, &mut index, Some("-f"), "--format")? {
+            opts.preset = Some(QualityPreset::CustomFormat(
+                parse_non_empty_flag_value(fmt, "--format")?,
+            ));
+        } else if let Some(preset) = parse_flag_or_eq(args, &mut index, Some("-p"), "--preset")? {
+            opts.preset = Some(parse_preset(preset)?);
+        } else if let Some(fmt) = parse_flag_or_eq(args, &mut index, None, "--audio-format")? {
+            opts.preset = Some(parse_audio_format_preset(fmt)?);
+        } else if let Some(j) = parse_flag_or_eq(args, &mut index, Some("-j"), "--concurrency")? {
+            opts.concurrency = Some(parse_concurrency_value(j)?);
+        } else if let Some(frags) = parse_flag_or_eq(args, &mut index, None, "--fragments")? {
+            opts.fragments = Some(parse_fragments_value(frags)?);
+        } else if arg == "--dry-run" {
+            opts.dry_run = true;
+            index += 1;
+        } else if arg == "--json" {
+            opts.json = true;
+            index += 1;
+        } else if arg == "--quiet" || arg == "-q" {
+            opts.quiet = true;
+            index += 1;
+        } else if arg == "--no-progress" {
+            opts.no_progress = true;
+            index += 1;
+        } else if arg == "--print-path" {
+            opts.print_path = true;
+            index += 1;
+        } else if arg == "--continue-on-error" {
+            opts.continue_on_error = true;
+            index += 1;
+        } else if arg == "--subfolder" {
+            opts.subfolder = true;
+            index += 1;
+        } else if let Some(path) = parse_flag_or_eq(args, &mut index, None, "--ytdlp")? {
+            opts.tools.ytdlp = Some(PathBuf::from(parse_non_empty_flag_value(path, "--ytdlp")?));
+        } else if let Some(path) = parse_flag_or_eq(args, &mut index, None, "--ffmpeg")? {
+            opts.tools.ffmpeg = Some(PathBuf::from(parse_non_empty_flag_value(path, "--ffmpeg")?));
+        } else if let Some(path) = parse_flag_or_eq(args, &mut index, None, "--deno")? {
+            opts.tools.deno = Some(PathBuf::from(parse_non_empty_flag_value(path, "--deno")?));
+        } else if let Some(file) = parse_flag_or_eq(args, &mut index, None, "--cookies")? {
+            opts.engine_opts.cookies_file = Some(PathBuf::from(parse_non_empty_flag_value(
+                file,
+                "--cookies",
+            )?));
+        } else if let Some(browser) =
+            parse_flag_or_eq(args, &mut index, None, "--cookies-from-browser")?
+        {
+            opts.engine_opts.cookies_from_browser =
+                Some(parse_non_empty_flag_value(browser, "--cookies-from-browser")?);
+        } else if let Some(clip) = parse_flag_or_eq(args, &mut index, None, "--clip")? {
+            opts.engine_opts.clip_section = Some(parse_non_empty_flag_value(clip, "--clip")?);
+        } else if let Some(clip) = parse_flag_or_eq(args, &mut index, None, "--section")? {
+            opts.engine_opts.clip_section = Some(parse_non_empty_flag_value(clip, "--section")?);
+        } else if let Some(langs) = arg.strip_prefix("--subs=") {
+            opts.engine_opts.embed_subs = true;
+            opts.engine_opts.sub_langs = Some(parse_non_empty_flag_value(langs, "--subs=")?);
+            index += 1;
+        } else if arg == "--subs" {
+            opts.engine_opts.embed_subs = true;
+            if let Some(next) = args.get(index + 1)
+                && !next.starts_with('-')
+                && !next.contains("://")
+                && parse_preset(next).is_err()
+            {
+                opts.engine_opts.sub_langs = Some(next.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+        } else if let Some(langs) = parse_flag_or_eq(args, &mut index, None, "--sub-langs")? {
+            opts.engine_opts.embed_subs = true;
+            opts.engine_opts.sub_langs = Some(parse_non_empty_flag_value(langs, "--sub-langs")?);
+        } else if arg == "--embed-metadata" {
+            opts.engine_opts.embed_metadata = true;
+            index += 1;
+        } else if arg == "--embed-thumb" || arg == "--embed-thumbnail" {
+            opts.engine_opts.embed_thumbnail = true;
+            index += 1;
+        } else if arg == "--embed-chapters" {
+            opts.engine_opts.embed_chapters = true;
+            index += 1;
+        } else if let Some(mode) = parse_flag_or_eq(args, &mut index, None, "--sponsorblock")? {
+            opts.engine_opts.sponsorblock = Some(parse_sponsorblock(mode)?);
+        } else if let Some(rate) = parse_flag_or_eq(args, &mut index, None, "--limit-rate")? {
+            opts.engine_opts.limit_rate = Some(parse_non_empty_flag_value(rate, "--limit-rate")?);
+        } else if let Some(proxy) = parse_flag_or_eq(args, &mut index, None, "--proxy")? {
+            opts.engine_opts.proxy = Some(parse_non_empty_flag_value(proxy, "--proxy")?);
+        } else if let Some(lang) = parse_flag_or_eq(args, &mut index, None, "--audio-lang")? {
+            opts.engine_opts.audio_lang = Some(parse_non_empty_flag_value(lang, "--audio-lang")?);
+        } else if let Some(archive) = parse_flag_or_eq(args, &mut index, None, "--archive")? {
+            opts.engine_opts.archive_file =
+                Some(PathBuf::from(parse_non_empty_flag_value(archive, "--archive")?));
+        } else if allow_yt_opts
+            && let Some(lim) = parse_flag_or_eq(args, &mut index, Some("-n"), "--limit")?
+        {
+            yt_opts.limit = parse_limit_value(lim)?;
+        } else if allow_yt_opts
+            && let Some(pages) = parse_flag_or_eq(args, &mut index, None, "--pages")?
+        {
+            yt_opts.pages = parse_pages_value(pages)?;
+        } else if allow_yt_opts
+            && let Some(cc) = parse_flag_or_eq(args, &mut index, None, "--country")?
+        {
+            yt_opts.country = Some(parse_non_empty_flag_value(cc, "--country")?);
+        } else if allow_yt_opts
+            && let Some(ll) = parse_flag_or_eq(args, &mut index, None, "--lang")?
+        {
+            yt_opts.lang = Some(parse_non_empty_flag_value(ll, "--lang")?);
+        } else if allow_yt_opts
+            && let Some(backend) = parse_flag_or_eq(args, &mut index, None, "--backend")?
+        {
+            yt_opts.backend = parse_backend_kind(backend)?;
+        } else if arg.starts_with('-') && arg != "-" {
+            bail!("unknown flag '{arg}'");
         } else {
             positional.push(arg.clone());
             index += 1;
         }
     }
 
-    Ok((positional, output_dir))
+    Ok((positional, opts, yt_opts, saw_help))
+}
+
+fn parse_probe_args(args: &[String]) -> Result<CliAction> {
+    let mut url: Option<String> = None;
+    let mut opts = ProbeCliOpts::default();
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--help" || arg == "-h" {
+            return Ok(CliAction::HelpTopic(HelpTopic::Probe));
+        } else if arg == "--json" {
+            opts.json = true;
+            index += 1;
+        } else if arg == "--video" {
+            opts.video_only = true;
+            index += 1;
+        } else if arg == "--audio" {
+            opts.audio_only = true;
+            index += 1;
+        } else if arg == "--verbose" {
+            opts.verbose = true;
+            index += 1;
+        } else if let Some(path) = parse_flag_or_eq(args, &mut index, None, "--ytdlp")? {
+            opts.tools.ytdlp = Some(PathBuf::from(parse_non_empty_flag_value(path, "--ytdlp")?));
+        } else if let Some(path) = parse_flag_or_eq(args, &mut index, None, "--deno")? {
+            opts.tools.deno = Some(PathBuf::from(parse_non_empty_flag_value(path, "--deno")?));
+        } else if let Some(file) = parse_flag_or_eq(args, &mut index, None, "--cookies")? {
+            opts.download_opts.cookies_file = Some(PathBuf::from(parse_non_empty_flag_value(
+                file,
+                "--cookies",
+            )?));
+        } else if let Some(browser) =
+            parse_flag_or_eq(args, &mut index, None, "--cookies-from-browser")?
+        {
+            opts.download_opts.cookies_from_browser =
+                Some(parse_non_empty_flag_value(browser, "--cookies-from-browser")?);
+        } else if let Some(proxy) = parse_flag_or_eq(args, &mut index, None, "--proxy")? {
+            opts.download_opts.proxy = Some(parse_non_empty_flag_value(proxy, "--proxy")?);
+        } else if arg.starts_with('-') {
+            bail!("unknown flag '{arg}' for probe");
+        } else if url.is_none() {
+            url = Some(arg.clone());
+            index += 1;
+        } else {
+            bail!("unexpected extra argument '{arg}' for probe. Usage: mh-cli probe <url> [flags]");
+        }
+    }
+
+    if opts.video_only && opts.audio_only {
+        bail!("--video and --audio cannot be combined");
+    }
+    let Some(url) = url else {
+        return Ok(CliAction::HelpTopic(HelpTopic::Probe));
+    };
+    Ok(CliAction::Probe { url, opts })
+}
+
+fn looks_like_url(token: &str) -> bool {
+    token.starts_with("http://") || token.starts_with("https://")
+}
+
+fn parse_download_args(args: &[String], audio_shortcut: bool) -> Result<CliAction> {
+    let (positional, mut opts, _, saw_help) = extract_download_options(args, false)?;
+    let topic = if audio_shortcut {
+        HelpTopic::Audio
+    } else {
+        HelpTopic::Download
+    };
+    if saw_help || positional.is_empty() {
+        return Ok(CliAction::HelpTopic(topic));
+    }
+
+    let mut urls = Vec::new();
+    let mut trailing_preset: Option<QualityPreset> = None;
+
+    for (pos_idx, token) in positional.iter().enumerate() {
+        if looks_like_url(token) {
+            urls.push(token.clone());
+        } else if !audio_shortcut
+            && urls.len() == 1
+            && pos_idx == positional.len() - 1
+            && opts.preset.is_none()
+        {
+            trailing_preset = Some(parse_preset(token)?);
+        } else if audio_shortcut
+            && urls.len() == 1
+            && pos_idx == positional.len() - 1
+            && opts.preset.is_none()
+        {
+            trailing_preset = Some(parse_audio_format_preset(token)?);
+        } else {
+            bail!(
+                "unexpected argument '{token}'. Pass http(s) URLs or use --preset/-p <preset>."
+            );
+        }
+    }
+
+    if urls.is_empty() {
+        return Ok(CliAction::HelpTopic(topic));
+    }
+
+    let preset = opts
+        .preset
+        .take()
+        .or(trailing_preset)
+        .unwrap_or(if audio_shortcut {
+            QualityPreset::AudioM4a
+        } else {
+            QualityPreset::Video1080p
+        });
+
+    Ok(CliAction::Download { urls, preset, opts })
+}
+
+fn parse_batch_args(args: &[String]) -> Result<CliAction> {
+    let (positional, mut opts, _, saw_help) = extract_download_options(args, false)?;
+    if saw_help || positional.is_empty() {
+        return Ok(CliAction::HelpTopic(HelpTopic::Batch));
+    }
+    if positional.len() > 1 {
+        bail!(
+            "unexpected extra argument '{}'. Usage: mh-cli batch <file|-> [flags]",
+            positional[1]
+        );
+    }
+    let preset = opts.preset.take().unwrap_or(QualityPreset::Video1080p);
+    Ok(CliAction::Batch {
+        source: positional[0].clone(),
+        preset,
+        opts,
+    })
+}
+
+fn parse_download_collection_args(args: &[String], is_playlist: bool) -> Result<CliAction> {
+    let (positional, mut dl_opts, yt_opts, saw_help) = extract_download_options(args, true)?;
+    let topic = if is_playlist {
+        HelpTopic::DownloadPlaylist
+    } else {
+        HelpTopic::DownloadChannel
+    };
+    if saw_help || positional.is_empty() {
+        return Ok(CliAction::HelpTopic(topic));
+    }
+    if positional.len() > 1 {
+        bail!("unexpected extra argument '{}'", positional[1]);
+    }
+    let preset = dl_opts.preset.take().unwrap_or(QualityPreset::Video1080p);
+    if is_playlist {
+        Ok(CliAction::DownloadPlaylist {
+            target: positional[0].clone(),
+            preset,
+            yt_opts,
+            dl_opts,
+        })
+    } else {
+        Ok(CliAction::DownloadChannel {
+            target: positional[0].clone(),
+            preset,
+            yt_opts,
+            dl_opts,
+        })
+    }
 }
 
 fn parse_setup_args(args: &[String]) -> Result<CliAction> {
@@ -749,6 +1165,19 @@ fn extract_playlist_id(input: &str) -> String {
 /// - YouTube playlist URL -> `playlist`
 /// - media URLs -> `download` (with optional trailing preset and `-o`/`--output`)
 /// - plain text -> `search`
+fn parse_help_topic(topic: &str) -> Option<HelpTopic> {
+    match topic.to_ascii_lowercase().as_str() {
+        "download" | "dl" | "get" => Some(HelpTopic::Download),
+        "audio" => Some(HelpTopic::Audio),
+        "batch" => Some(HelpTopic::Batch),
+        "download-playlist" => Some(HelpTopic::DownloadPlaylist),
+        "download-channel" => Some(HelpTopic::DownloadChannel),
+        "probe" => Some(HelpTopic::Probe),
+        "presets" => Some(HelpTopic::Presets),
+        _ => None,
+    }
+}
+
 fn parse_args(args: &[String]) -> Result<CliAction> {
     let Some(first) = args.first() else {
         return Ok(CliAction::Help);
@@ -763,36 +1192,25 @@ fn parse_args(args: &[String]) -> Result<CliAction> {
         "channel" => parse_channel_args(&args[1..]),
         "playlist" => parse_playlist_args(&args[1..]),
         "yt-check" => parse_yt_check_args(&args[1..]),
-        "probe" => match &args[1..] {
-            [] => Ok(CliAction::Help),
-            [url] => Ok(CliAction::Probe(url.clone())),
-            [_, extra, ..] => {
-                bail!("unexpected extra argument '{extra}' for probe. Usage: mh-cli probe <url>")
+        "presets" => {
+            if args.get(1).is_some_and(|a| a == "--help" || a == "-h") {
+                Ok(CliAction::HelpTopic(HelpTopic::Presets))
+            } else {
+                Ok(CliAction::Presets)
             }
-        },
-        "download" => {
-            let (positional, output_dir) = extract_download_options(&args[1..])?;
-            let Some(url) = positional.first() else {
-                return Ok(CliAction::Help);
-            };
-            let preset = match positional.get(1) {
-                Some(alias) => parse_preset(alias)?,
-                None => QualityPreset::Video1080p,
-            };
-            if positional.len() > 2 {
-                bail!(
-                    "unexpected extra argument '{}'. Usage: mh-cli download <url> [preset] [-o <dir>]",
-                    positional[2]
-                );
-            }
-            Ok(CliAction::Download {
-                url: url.clone(),
-                preset,
-                output_dir,
-            })
         }
+        "probe" => parse_probe_args(&args[1..]),
+        "download" | "dl" | "get" => parse_download_args(&args[1..], false),
+        "audio" => parse_download_args(&args[1..], true),
+        "batch" => parse_batch_args(&args[1..]),
+        "download-playlist" => parse_download_collection_args(&args[1..], true),
+        "download-channel" => parse_download_collection_args(&args[1..], false),
         "--version" | "-v" => Ok(CliAction::Version),
-        "help" | "--help" | "-h" => Ok(CliAction::Help),
+        "help" => match args.get(1).and_then(|t| parse_help_topic(t)) {
+            Some(topic) => Ok(CliAction::HelpTopic(topic)),
+            None => Ok(CliAction::Help),
+        },
+        "--help" | "-h" => Ok(CliAction::Help),
         _ => {
             // Smart-route YouTube channels and playlists before generic media URLs.
             if is_youtube_channel_target(first) {
@@ -817,34 +1235,45 @@ fn parse_args(args: &[String]) -> Result<CliAction> {
             }
 
             // Smart-route a direct media URL first so trailing `<preset>` and
-            // `-o`/`--output <dir>` tokens are preserved instead of turning
-            // `<url> <preset>` into a search query.
+            // download flags are preserved instead of turning `<url> <preset>`
+            // into a search query.
             match mh_router::classify(first) {
                 RouteIntent::YouTubeVideo { url, .. }
                 | RouteIntent::ExternalMediaUrl { url, .. } => {
-                    let (positional, output_dir) = extract_download_options(&args[1..])?;
-                    let preset = match positional.first() {
-                        Some(alias) => parse_preset(alias)?,
-                        None => QualityPreset::Video1080p,
-                    };
-                    if positional.len() > 1 {
-                        bail!(
-                            "unexpected extra argument '{}'. Usage: mh-cli <url> [preset] [-o <dir>]",
-                            positional[1]
-                        );
+                    let (positional, mut opts, _, saw_help) =
+                        extract_download_options(&args[1..], false)?;
+                    if saw_help {
+                        return Ok(CliAction::HelpTopic(HelpTopic::Download));
                     }
-                    Ok(CliAction::Download {
-                        url,
-                        preset,
-                        output_dir,
-                    })
+                    let mut urls = vec![url];
+                    let mut trailing_preset = None;
+                    for (pos_idx, token) in positional.iter().enumerate() {
+                        if looks_like_url(token) {
+                            urls.push(token.clone());
+                        } else if urls.len() == 1
+                            && pos_idx == positional.len() - 1
+                            && opts.preset.is_none()
+                        {
+                            trailing_preset = Some(parse_preset(token)?);
+                        } else {
+                            bail!(
+                                "unexpected extra argument '{token}'. Usage: mh-cli <url> [preset] [flags]"
+                            );
+                        }
+                    }
+                    let preset = opts
+                        .preset
+                        .take()
+                        .or(trailing_preset)
+                        .unwrap_or(QualityPreset::Video1080p);
+                    Ok(CliAction::Download { urls, preset, opts })
                 }
                 _ => match mh_router::classify(&args.join(" ")) {
                     RouteIntent::YouTubeVideo { url, .. }
                     | RouteIntent::ExternalMediaUrl { url, .. } => Ok(CliAction::Download {
-                        url,
+                        urls: vec![url],
                         preset: QualityPreset::Video1080p,
-                        output_dir: None,
+                        opts: DownloadCliOpts::default(),
                     }),
                     RouteIntent::SearchQuery(query) => Ok(CliAction::Search {
                         query,
@@ -864,32 +1293,96 @@ fn print_help() {
          Usage:\n  \
          mh-cli doctor                                         Check yt-dlp, FFmpeg, and Deno\n  \
          mh-cli setup [--dry-run] [-y|--yes]                   Install missing or outdated tools\n  \
-         mh-cli tools status                                   Show tool health and managed bin_dir\n  \
-         mh-cli tools check [yt-dlp|ffmpeg|deno|all]           Check for updates (read-only)\n  \
-         mh-cli tools install [tool|all] [--force] [--dry-run] [-y]\n  \
-         mh-cli tools update [tool|all] [--dry-run] [-y]       Update outdated tools\n  \
-         mh-cli tools path [yt-dlp|ffmpeg|deno]                Print bin_dir or resolved tool path\n  \
-         mh-cli tools remove <yt-dlp|ffmpeg|deno|all> [-y]     Remove managed binaries only\n  \
+         mh-cli tools <status|check|install|update|path|remove> Manage yt-dlp, FFmpeg, and Deno\n  \
          mh-cli feed [category] [yt-opts]                      trending|music|gaming|tech|news|sports|education\n  \
          mh-cli search <query...> [--type <t>] [yt-opts]       all|videos|channels|playlists (default: videos)\n  \
          mh-cli info <id-or-url> [--desc] [--related] [yt-opts] Inspect YouTube video metadata\n  \
          mh-cli channel <@handle|id|url> [yt-opts]             List a channel's info and latest videos\n  \
          mh-cli playlist <id-or-url> [yt-opts]                 List a playlist's videos\n  \
          mh-cli yt-check [--country <CC>] [--lang <LL>]        Probe rustypipe and oxipipe backends\n  \
-         mh-cli probe <url>                                    Show downloadable formats\n  \
-         mh-cli download <url> [preset] [-o <dir>]             1080p|best|720p|480p|mp3|m4a\n  \
+         mh-cli presets                                        List quality presets and codec selectors\n  \
+         mh-cli probe <url> [probe-opts]                       Show downloadable formats\n  \
+         mh-cli download|dl|get <url...> [preset] [dl-opts]    Download one or more URLs\n  \
+         mh-cli audio <url...> [mp3|m4a|opus|flac|wav] [opts]  Audio-only shortcut (default: m4a)\n  \
+         mh-cli batch <file|-> [dl-opts]                       Download URLs from a file or stdin\n  \
+         mh-cli download-playlist <id-or-url> [yt+dl-opts]     Download videos from a playlist\n  \
+         mh-cli download-channel <@handle|id|url> [yt+dl-opts] Download latest videos from a channel\n  \
          mh-cli --version | -v                                 Print CLI version\n\n\
-         YouTube options [yt-opts]:\n  \
-         --limit, -n <N>            Max items to print (default: 15, 0 = all)\n  \
-         --pages <N>                Pages to fetch (default: 1, max: 10)\n  \
-         --country <CC>             Country code (env: MH_COUNTRY, default: US)\n  \
-         --lang <LL>                Language code (env: MH_LANG, default: en)\n  \
-         --backend <name>           rustypipe|oxipipe (default: rustypipe)\n  \
-         --urls                     Print one URL per line\n  \
-         --json                     Print structured JSON output\n\n\
+         Run `mh-cli <command> --help` for detailed flags on download, audio, batch, probe, or presets.\n\n\
          Smart routing: paste a video URL to download, @handle or channel URL to browse channel,\n\
          playlist URL to browse playlist, or plain text to search."
     );
+}
+
+fn print_help_topic(topic: HelpTopic) {
+    match topic {
+        HelpTopic::Download
+        | HelpTopic::Audio
+        | HelpTopic::Batch
+        | HelpTopic::DownloadPlaylist
+        | HelpTopic::DownloadChannel => {
+            let header = match topic {
+                HelpTopic::Audio => "Usage: mh-cli audio <url...> [mp3|m4a|opus|flac|wav] [dl-opts]",
+                HelpTopic::Batch => "Usage: mh-cli batch <file|-> [dl-opts]",
+                HelpTopic::DownloadPlaylist => {
+                    "Usage: mh-cli download-playlist <id-or-url> [yt-opts] [dl-opts]"
+                }
+                HelpTopic::DownloadChannel => {
+                    "Usage: mh-cli download-channel <@handle|id|url> [yt-opts] [dl-opts]"
+                }
+                _ => "Usage: mh-cli download|dl|get <url...> [preset] [dl-opts]",
+            };
+            println!(
+                "{header}\n\n\
+                 Quality & Format:\n  \
+                 -p, --preset <name>          1080p|best|720p|480p|mp3|m4a|opus|flac|wav\n  \
+                 -f, --format <id>            Custom yt-dlp format ID (auto-pairs audio for video-only)\n  \
+                 --audio-format <fmt>         mp3|m4a|opus|flac|wav\n  \
+                 --audio-lang <lang>          Prefer audio language track over auto-dubs (e.g. en, ar)\n\n\
+                 Output & Queue:\n  \
+                 -o, --output <dir>           Output directory (default: current working directory)\n  \
+                 --subfolder                  Create a playlist/channel subfolder under output dir\n  \
+                 -j, --concurrency <1..8>     Parallel downloads (default: 1 single, 3 batch)\n  \
+                 --fragments <1..16>          Concurrent DASH/HLS fragments (default: 4)\n  \
+                 --continue-on-error          Keep going in multi-URL/batch runs and print summary\n  \
+                 --dry-run                    Show resolved plan without downloading\n  \
+                 --json                       Emit NDJSON progress/result events\n  \
+                 -q, --quiet                  Suppress progress and status text\n  \
+                 --no-progress                Disable progress bar (auto-disabled when not a TTY)\n  \
+                 --print-path                 Print only final output path(s) to stdout\n\n\
+                 Advanced Options:\n  \
+                 --cookies <file>             Netscape cookies file (contents are never logged)\n  \
+                 --cookies-from-browser <b>   Read cookies from browser (chrome, edge, firefox, brave)\n  \
+                 --clip <start-end>           Download time slice (e.g. 01:15-02:30)\n  \
+                 --subs [langs]               Embed subtitles (optional comma-separated langs, e.g. en,ar)\n  \
+                 --embed-metadata             Embed media metadata tags\n  \
+                 --embed-thumb                Embed thumbnail as cover art\n  \
+                 --embed-chapters             Embed video chapters\n  \
+                 --sponsorblock <mark|remove> Mark or cut SponsorBlock segments\n  \
+                 --limit-rate <rate>          Bandwidth cap (e.g. 5M, 500K)\n  \
+                 --proxy <url>                HTTP/SOCKS5 proxy URL\n  \
+                 --archive <file>             Skip already-downloaded IDs via yt-dlp archive file\n  \
+                 --ytdlp|--ffmpeg|--deno <p>  Override managed tool binary paths"
+            );
+        }
+        HelpTopic::Probe => println!(
+            "Usage: mh-cli probe <url> [flags]\n\n\
+             Flags:\n  \
+             --json                     Print ProbedMedia as JSON\n  \
+             --video                    Show video formats only\n  \
+             --audio                    Show audio-only formats only\n  \
+             --verbose                  Include raw vcodec/acodec strings\n  \
+             --cookies <file>           Netscape cookies file\n  \
+             --cookies-from-browser <b> Read cookies from browser\n  \
+             --proxy <url>              HTTP/SOCKS5 proxy URL\n  \
+             --ytdlp <path>             Override yt-dlp binary path\n  \
+             --deno <path>              Override Deno binary path"
+        ),
+        HelpTopic::Presets => println!(
+            "Usage: mh-cli presets\n\n\
+             Lists all built-in quality presets, their codec priority, and yt-dlp selectors."
+        ),
+    }
 }
 
 fn format_tool_row(kind: ToolKind, info: Option<&ToolInfo>) -> String {
@@ -1692,19 +2185,44 @@ async fn yt_check(country: Option<String>, lang: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// Build a download engine wired to the tools `mh-tools` finds,
-/// verifying upfront that `yt-dlp` is ready.
-async fn download_engine(output_dir: PathBuf) -> Result<DownloadEngine> {
-    let snapshot = ToolManager::new_default().inspect_all().await;
-    if snapshot.ytdlp_path().is_none() {
-        bail!("yt-dlp is not ready. Run `mh-cli setup` to install required tools.");
-    }
+/// Build a download engine using explicit `--ytdlp`/`--ffmpeg`/`--deno`
+/// overrides when provided, falling back to `mh-tools` auto-detection.
+async fn build_download_engine(
+    output_dir: PathBuf,
+    concurrency: usize,
+    fragments: u8,
+    overrides: &ToolOverrides,
+) -> Result<DownloadEngine> {
+    let (ytdlp_path, ffmpeg_path, deno_path) = if overrides.ytdlp.is_some() {
+        (
+            overrides.ytdlp.clone(),
+            overrides.ffmpeg.clone(),
+            overrides.deno.clone(),
+        )
+    } else {
+        let snapshot = ToolManager::new_default().inspect_all().await;
+        if snapshot.ytdlp_path().is_none() {
+            bail!("yt-dlp is not ready. Run `mh-cli setup` to install required tools.");
+        }
+        (
+            snapshot.ytdlp_path().map(Path::to_path_buf),
+            overrides
+                .ffmpeg
+                .clone()
+                .or_else(|| snapshot.ffmpeg_path().map(Path::to_path_buf)),
+            overrides
+                .deno
+                .clone()
+                .or_else(|| snapshot.deno_path().map(Path::to_path_buf)),
+        )
+    };
     Ok(DownloadEngine::new(DownloaderConfig {
-        ytdlp_path: snapshot.ytdlp_path().map(Path::to_path_buf),
-        ffmpeg_path: snapshot.ffmpeg_path().map(Path::to_path_buf),
-        deno_path: snapshot.deno_path().map(Path::to_path_buf),
+        ytdlp_path,
+        ffmpeg_path,
+        deno_path,
         default_output_dir: output_dir,
-        ..DownloaderConfig::default()
+        max_concurrent: concurrency.clamp(1, 8),
+        concurrent_fragments: fragments.clamp(1, 16),
     }))
 }
 
@@ -1714,9 +2232,57 @@ fn resolve_output_dir(output_dir: Option<PathBuf>) -> PathBuf {
     })
 }
 
-async fn probe(url: &str) -> Result<()> {
-    let engine = download_engine(resolve_output_dir(None)).await?;
-    let media = engine.probe(url).await?;
+fn sanitize_folder_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "MediaHub".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+fn print_presets() {
+    let all = [
+        ("1080p", QualityPreset::Video1080p),
+        ("best", QualityPreset::BestMp4),
+        ("720p", QualityPreset::Video720p),
+        ("480p", QualityPreset::Video480p),
+        ("mp3", QualityPreset::AudioMp3),
+        ("m4a", QualityPreset::AudioM4a),
+        ("opus", QualityPreset::AudioOpus),
+        ("flac", QualityPreset::AudioFlac),
+        ("wav", QualityPreset::AudioWav),
+    ];
+    for (alias, preset) in all {
+        println!(
+            "{:<6} {:<20} -f {}",
+            alias,
+            preset.label(),
+            preset.ytdlp_format_selector()
+        );
+    }
+}
+
+async fn probe(url: &str, opts: ProbeCliOpts) -> Result<()> {
+    let engine = build_download_engine(resolve_output_dir(None), 1, 4, &opts.tools).await?;
+    let mut media = engine.probe_with_options(url, &opts.download_opts).await?;
+    if opts.video_only {
+        media.formats.retain(|f| !f.is_audio_only);
+    } else if opts.audio_only {
+        media.formats.retain(|f| f.is_audio_only);
+    }
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&media)?);
+        return Ok(());
+    }
     println!("{}", media.title);
     let duration = format_duration((media.duration_secs > 0).then_some(media.duration_secs), false);
     if duration.is_empty() {
@@ -1725,7 +2291,16 @@ async fn probe(url: &str) -> Result<()> {
         println!("{} · {}", media.uploader, duration);
     }
     for format in &media.formats {
-        println!("[{}] {}", format.format_id, format.label);
+        if opts.verbose {
+            let vcodec = format.vcodec.as_deref().unwrap_or("-");
+            let acodec = format.acodec.as_deref().unwrap_or("-");
+            println!(
+                "[{}] {}  (vcodec={vcodec}, acodec={acodec})",
+                format.format_id, format.label
+            );
+        } else {
+            println!("[{}] {}", format.format_id, format.label);
+        }
     }
     Ok(())
 }
@@ -1776,25 +2351,27 @@ fn handle_status_transition(
     }
 }
 
-fn handle_job_update(job: DownloadJob, printed_merging: &mut bool) -> LoopAction {
+fn handle_job_update(job: DownloadJob, printed_merging: &mut bool, show_progress: bool) -> LoopAction {
     if matches!(job.status, JobStatus::Downloading) {
-        let total = job
-            .total_bytes
-            .map(format_bytes)
-            .unwrap_or_else(|| "?".to_string());
-        let eta = job
-            .eta_secs
-            .map(|secs| format!("{secs}s"))
-            .unwrap_or_else(|| "?".to_string());
-        print!(
-            "\r{:>5.1}%  {} / {}  {}  ETA {}\x1b[K",
-            job.progress * 100.0,
-            format_bytes(job.downloaded_bytes),
-            total,
-            format_speed(job.speed_bps),
-            eta
-        );
-        let _ = std::io::stdout().flush();
+        if show_progress {
+            let total = job
+                .total_bytes
+                .map(format_bytes)
+                .unwrap_or_else(|| "?".to_string());
+            let eta = job
+                .eta_secs
+                .map(|secs| format!("{secs}s"))
+                .unwrap_or_else(|| "?".to_string());
+            print!(
+                "\r{:>5.1}%  {} / {}  {}  ETA {}\x1b[K",
+                job.progress * 100.0,
+                format_bytes(job.downloaded_bytes),
+                total,
+                format_speed(job.speed_bps),
+                eta
+            );
+            let _ = std::io::stdout().flush();
+        }
         return LoopAction::Continue;
     }
     handle_status_transition(
@@ -1805,72 +2382,334 @@ fn handle_job_update(job: DownloadJob, printed_merging: &mut bool) -> LoopAction
     )
 }
 
-async fn download(url: String, preset: QualityPreset, output_dir: Option<PathBuf>) -> Result<()> {
-    let target_dir = resolve_output_dir(output_dir);
-    let engine = download_engine(target_dir.clone()).await?;
-    let mut events = engine.subscribe();
-    let job = engine
-        .enqueue(DownloadRequest {
-            url,
-            title: String::new(),
-            channel_name: String::new(),
-            thumbnail_url: String::new(),
-            preset,
-            output_dir: Some(target_dir),
-        })
-        .await?;
-    println!("Downloading {} ...", job.url);
-    let mut printed_merging = false;
+fn print_dry_run(
+    requests: &[DownloadRequest],
+    target_dir: &Path,
+    concurrency: usize,
+    fragments: u8,
+    preset: &QualityPreset,
+    opts: &DownloadCliOpts,
+) {
+    let selector = resolve_format_selector(preset, opts.engine_opts.audio_lang.as_deref());
+    println!("Dry run ({} item(s)):", requests.len());
+    println!("  Output dir:   {}", target_dir.display());
+    println!("  Preset:       {} (-f {selector})", preset.label());
+    println!("  Concurrency:  {concurrency} (fragments: {fragments})");
+    if let Some(file) = &opts.engine_opts.cookies_file {
+        // Security: print only the path, never read or print cookie contents.
+        println!("  Cookies:      file ({})", file.display());
+    } else if let Some(browser) = &opts.engine_opts.cookies_from_browser {
+        println!("  Cookies:      browser ({browser})");
+    }
+    if let Some(clip) = &opts.engine_opts.clip_section {
+        println!("  Clip section: {clip}");
+    }
+    if opts.engine_opts.embed_subs {
+        let langs = opts.engine_opts.sub_langs.as_deref().unwrap_or("default");
+        println!("  Subtitles:    embed ({langs})");
+    }
+    if let Some(sb) = opts.engine_opts.sponsorblock {
+        println!("  SponsorBlock: {sb:?}");
+    }
+    if let Some(rate) = &opts.engine_opts.limit_rate {
+        println!("  Rate limit:   {rate}");
+    }
+    if let Some(proxy) = &opts.engine_opts.proxy {
+        println!("  Proxy:        {proxy}");
+    }
+    if let Some(archive) = &opts.engine_opts.archive_file {
+        println!("  Archive:      {}", archive.display());
+    }
+    for (idx, req) in requests.iter().enumerate() {
+        println!("  {:>2}. {}", idx + 1, req.url);
+    }
+}
 
-    loop {
+fn emit_job_ndjson(job: &DownloadJob) {
+    if let Ok(line) = job.to_json() {
+        println!("{line}");
+    }
+}
+
+fn is_terminal_status(status: JobStatus) -> bool {
+    matches!(
+        status,
+        JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled | JobStatus::Paused
+    )
+}
+
+async fn drain_all_jobs(engine: &DownloadEngine, active_ids: &[String]) {
+    for id in active_ids {
+        let _ = engine.pause_and_wait(id).await;
+    }
+}
+
+async fn download_requests(
+    requests: Vec<DownloadRequest>,
+    preset: QualityPreset,
+    opts: DownloadCliOpts,
+) -> Result<()> {
+    if requests.is_empty() {
+        bail!("no URLs to download");
+    }
+    let target_dir = resolve_output_dir(opts.output_dir.clone());
+    let default_concurrency = if requests.len() > 1 { 3 } else { 1 };
+    let concurrency = opts.concurrency.unwrap_or(default_concurrency).clamp(1, 8);
+    let fragments = opts.fragments.unwrap_or(4).clamp(1, 16);
+
+    if opts.dry_run {
+        print_dry_run(&requests, &target_dir, concurrency, fragments, &preset, &opts);
+        return Ok(());
+    }
+
+    let engine = build_download_engine(target_dir.clone(), concurrency, fragments, &opts.tools).await?;
+    let mut events = engine.subscribe();
+    let show_progress = !opts.quiet
+        && !opts.no_progress
+        && !opts.json
+        && !opts.print_path
+        && requests.len() == 1
+        && std::io::stdout().is_terminal();
+
+    let mut tracked: HashMap<String, DownloadJob> = HashMap::new();
+    let mut ordered_ids: Vec<String> = Vec::with_capacity(requests.len());
+    for mut req in requests {
+        req.output_dir = Some(target_dir.clone());
+        let job = engine.enqueue(req).await?;
+        if !opts.quiet && !opts.json && !opts.print_path && ordered_ids.is_empty() {
+            println!("Downloading {} ...", job.url);
+        }
+        ordered_ids.push(job.id.clone());
+        tracked.insert(job.id.clone(), job);
+    }
+
+    if ordered_ids.len() > 1 && !opts.quiet && !opts.json && !opts.print_path {
+        println!(
+            "Queued {} downloads (concurrency: {concurrency}) -> {}",
+            ordered_ids.len(),
+            target_dir.display()
+        );
+    }
+
+    let mut printed_merging = false;
+    let mut finished_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut first_error: Option<String> = None;
+
+    while finished_ids.len() < ordered_ids.len() {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                engine.pause_and_wait(&job.id).await?;
-                println!("\nPaused. The partial file is kept; run the same command to resume.");
+                let remaining: Vec<String> = ordered_ids
+                    .iter()
+                    .filter(|id| !finished_ids.contains(*id))
+                    .cloned()
+                    .collect();
+                drain_all_jobs(&engine, &remaining).await;
+                if !opts.quiet && !opts.json && !opts.print_path {
+                    println!("\nPaused. Partial file(s) kept; re-run to resume.");
+                }
                 return Ok(());
             }
             event = events.recv() => {
-                match event {
-                    Ok(event) => {
-                        if event.job.id != job.id {
-                            continue;
-                        }
-                        if let LoopAction::Done(result) =
-                            handle_job_update(event.job, &mut printed_merging)
-                        {
-                            return result;
-                        }
-                    }
+                let updates: Vec<DownloadJob> = match event {
+                    Ok(ev) => vec![ev.job],
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Re-check job state from the engine so a dropped
-                        // terminal event can never hang the CLI.
-                        let current = engine
-                            .list_jobs()
-                            .await
-                            .into_iter()
-                            .find(|candidate| candidate.id == job.id);
-                        match current {
-                            Some(current_job) => {
-                                if let LoopAction::Done(result) =
-                                    handle_job_update(current_job, &mut printed_merging)
-                                {
-                                    return result;
+                        engine.list_jobs().await
+                    }
+                    Err(error) => bail!("event channel closed: {error}"),
+                };
+
+                for job in updates {
+                    if !tracked.contains_key(&job.id) || finished_ids.contains(&job.id) {
+                        continue;
+                    }
+                    if opts.json {
+                        emit_job_ndjson(&job);
+                    }
+                    if ordered_ids.len() == 1 && !opts.json && !opts.quiet && !opts.print_path {
+                        if let LoopAction::Done(res) = handle_job_update(job.clone(), &mut printed_merging, show_progress) {
+                            return res;
+                        }
+                        continue;
+                    }
+
+                    if is_terminal_status(job.status) {
+                        finished_ids.insert(job.id.clone());
+                        match job.status {
+                            JobStatus::Completed => {
+                                succeeded += 1;
+                                if opts.print_path {
+                                    if let Some(path) = &job.output_path {
+                                        println!("{}", path.display());
+                                    }
+                                } else if !opts.quiet && !opts.json {
+                                    match &job.output_path {
+                                        Some(path) => println!("[OK] {}", path.display()),
+                                        None => println!("[OK] {}", job.url),
+                                    }
                                 }
                             }
-                            None => {
-                                println!();
-                                bail!("download job {} is no longer tracked by the engine", job.id);
+                            JobStatus::Failed => {
+                                failed += 1;
+                                let msg = job.error.clone().unwrap_or_else(|| "unknown error".into());
+                                if !opts.quiet && !opts.json {
+                                    eprintln!("[FAIL] {} — {msg}", job.url);
+                                }
+                                if first_error.is_none() {
+                                    first_error = Some(msg);
+                                }
+                                if !opts.continue_on_error {
+                                    let remaining: Vec<String> = ordered_ids
+                                        .iter()
+                                        .filter(|id| !finished_ids.contains(*id))
+                                        .cloned()
+                                        .collect();
+                                    drain_all_jobs(&engine, &remaining).await;
+                                    bail!("download failed: {}", first_error.unwrap_or_default());
+                                }
                             }
+                            JobStatus::Cancelled | JobStatus::Paused => {
+                                failed += 1;
+                            }
+                            _ => {}
                         }
-                    }
-                    Err(error) => {
-                        println!();
-                        bail!("event channel closed: {error}");
                     }
                 }
             }
         }
     }
+
+    if ordered_ids.len() > 1 && !opts.quiet && !opts.json && !opts.print_path {
+        println!(
+            "Summary: {succeeded} succeeded, {failed} failed (total: {})",
+            ordered_ids.len()
+        );
+    }
+    if failed > 0 && !opts.continue_on_error {
+        bail!(
+            "download failed: {}",
+            first_error.unwrap_or_else(|| "one or more downloads failed".into())
+        );
+    }
+    if failed > 0 && succeeded == 0 {
+        bail!(
+            "all {} downloads failed (first error: {})",
+            failed,
+            first_error.unwrap_or_else(|| "unknown".into())
+        );
+    }
+    Ok(())
+}
+
+async fn download(urls: Vec<String>, preset: QualityPreset, opts: DownloadCliOpts) -> Result<()> {
+    let requests: Vec<DownloadRequest> = urls
+        .into_iter()
+        .map(|url| DownloadRequest {
+            url,
+            title: String::new(),
+            channel_name: String::new(),
+            thumbnail_url: String::new(),
+            preset: preset.clone(),
+            output_dir: opts.output_dir.clone(),
+            options: opts.engine_opts.clone(),
+        })
+        .collect();
+    download_requests(requests, preset, opts).await
+}
+
+fn read_batch_urls(source: &str) -> Result<Vec<String>> {
+    let raw_lines: Vec<String> = if source == "-" {
+        let stdin = std::io::stdin();
+        stdin
+            .lock()
+            .lines()
+            .collect::<std::io::Result<Vec<_>>>()
+            .context("reading URLs from stdin")?
+    } else {
+        let content = std::fs::read_to_string(source)
+            .with_context(|| format!("reading batch file '{source}'"))?;
+        content.lines().map(str::to_string).collect()
+    };
+    let urls: Vec<String> = raw_lines
+        .into_iter()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    if urls.is_empty() {
+        bail!("no URLs found in batch source '{source}'");
+    }
+    Ok(urls)
+}
+
+async fn batch(source: String, preset: QualityPreset, opts: DownloadCliOpts) -> Result<()> {
+    let urls = read_batch_urls(&source)?;
+    download(urls, preset, opts).await
+}
+
+async fn download_playlist(
+    target: &str,
+    preset: QualityPreset,
+    yt_opts: YouTubeOpts,
+    mut dl_opts: DownloadCliOpts,
+) -> Result<()> {
+    let yt_engine = build_youtube_engine(&yt_opts)?;
+    let playlist_id = extract_playlist_id(target);
+    let (mut info, cursor) = yt_engine.get_playlist(&playlist_id).await?;
+    info.videos = paginate_videos(&yt_engine, info.videos, cursor, &yt_opts).await?;
+    if info.videos.is_empty() {
+        bail!("playlist '{playlist_id}' has no videos");
+    }
+    if dl_opts.subfolder {
+        let base = resolve_output_dir(dl_opts.output_dir.take());
+        dl_opts.output_dir = Some(base.join(sanitize_folder_name(&info.title)));
+    }
+    let requests: Vec<DownloadRequest> = info
+        .videos
+        .into_iter()
+        .map(|v| DownloadRequest {
+            url: v.watch_url,
+            title: v.title,
+            channel_name: v.channel_name,
+            thumbnail_url: String::new(),
+            preset: preset.clone(),
+            output_dir: dl_opts.output_dir.clone(),
+            options: dl_opts.engine_opts.clone(),
+        })
+        .collect();
+    download_requests(requests, preset, dl_opts).await
+}
+
+async fn download_channel(
+    target: &str,
+    preset: QualityPreset,
+    yt_opts: YouTubeOpts,
+    mut dl_opts: DownloadCliOpts,
+) -> Result<()> {
+    let yt_engine = build_youtube_engine(&yt_opts)?;
+    let (mut info, cursor) = yt_engine.get_channel(target).await?;
+    info.videos = paginate_videos(&yt_engine, info.videos, cursor, &yt_opts).await?;
+    if info.videos.is_empty() {
+        bail!("channel '{target}' has no videos");
+    }
+    if dl_opts.subfolder {
+        let base = resolve_output_dir(dl_opts.output_dir.take());
+        dl_opts.output_dir = Some(base.join(sanitize_folder_name(&info.name)));
+    }
+    let requests: Vec<DownloadRequest> = info
+        .videos
+        .into_iter()
+        .map(|v| DownloadRequest {
+            url: v.watch_url,
+            title: v.title,
+            channel_name: v.channel_name,
+            thumbnail_url: String::new(),
+            preset: preset.clone(),
+            output_dir: dl_opts.output_dir.clone(),
+            options: dl_opts.engine_opts.clone(),
+        })
+        .collect();
+    download_requests(requests, preset, dl_opts).await
 }
 
 #[tokio::main]
@@ -1895,18 +2734,39 @@ async fn main() {
         Ok(CliAction::Channel { target, opts }) => channel(&target, opts).await,
         Ok(CliAction::Playlist { target, opts }) => playlist(&target, opts).await,
         Ok(CliAction::YtCheck { country, lang }) => yt_check(country, lang).await,
-        Ok(CliAction::Probe(url)) => probe(&url).await,
-        Ok(CliAction::Download {
-            url,
+        Ok(CliAction::Presets) => {
+            print_presets();
+            Ok(())
+        }
+        Ok(CliAction::Probe { url, opts }) => probe(&url, opts).await,
+        Ok(CliAction::Download { urls, preset, opts }) => download(urls, preset, opts).await,
+        Ok(CliAction::Batch {
+            source,
             preset,
-            output_dir,
-        }) => download(url, preset, output_dir).await,
+            opts,
+        }) => batch(source, preset, opts).await,
+        Ok(CliAction::DownloadPlaylist {
+            target,
+            preset,
+            yt_opts,
+            dl_opts,
+        }) => download_playlist(&target, preset, yt_opts, dl_opts).await,
+        Ok(CliAction::DownloadChannel {
+            target,
+            preset,
+            yt_opts,
+            dl_opts,
+        }) => download_channel(&target, preset, yt_opts, dl_opts).await,
         Ok(CliAction::Version) => {
             println!("mh-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Ok(CliAction::Help) => {
             print_help();
+            Ok(())
+        }
+        Ok(CliAction::HelpTopic(topic)) => {
+            print_help_topic(topic);
             Ok(())
         }
         Err(error) => Err(error),
@@ -1978,22 +2838,25 @@ mod tests {
         );
         assert_eq!(
             parse_args(&args(&["probe", "https://youtu.be/dQw4w9WgXcQ"])).unwrap(),
-            CliAction::Probe("https://youtu.be/dQw4w9WgXcQ".to_string())
+            CliAction::Probe {
+                url: "https://youtu.be/dQw4w9WgXcQ".to_string(),
+                opts: ProbeCliOpts::default(),
+            }
         );
         assert_eq!(
             parse_args(&args(&["download", "https://youtu.be/dQw4w9WgXcQ", "mp3"])).unwrap(),
             CliAction::Download {
-                url: "https://youtu.be/dQw4w9WgXcQ".to_string(),
+                urls: vec!["https://youtu.be/dQw4w9WgXcQ".to_string()],
                 preset: QualityPreset::AudioMp3,
-                output_dir: None,
+                opts: DownloadCliOpts::default(),
             }
         );
         assert_eq!(
             parse_args(&args(&["download", "https://youtu.be/dQw4w9WgXcQ"])).unwrap(),
             CliAction::Download {
-                url: "https://youtu.be/dQw4w9WgXcQ".to_string(),
+                urls: vec!["https://youtu.be/dQw4w9WgXcQ".to_string()],
                 preset: QualityPreset::Video1080p,
-                output_dir: None,
+                opts: DownloadCliOpts::default(),
             }
         );
     }
@@ -2380,9 +3243,12 @@ mod tests {
             ]))
             .unwrap(),
             CliAction::Download {
-                url: "https://youtu.be/dQw4w9WgXcQ".to_string(),
+                urls: vec!["https://youtu.be/dQw4w9WgXcQ".to_string()],
                 preset: QualityPreset::Video720p,
-                output_dir: Some(PathBuf::from("/tmp/media")),
+                opts: DownloadCliOpts {
+                    output_dir: Some(PathBuf::from("/tmp/media")),
+                    ..DownloadCliOpts::default()
+                },
             }
         );
         assert_eq!(
@@ -2394,9 +3260,12 @@ mod tests {
             ]))
             .unwrap(),
             CliAction::Download {
-                url: "https://youtu.be/dQw4w9WgXcQ".to_string(),
+                urls: vec!["https://youtu.be/dQw4w9WgXcQ".to_string()],
                 preset: QualityPreset::AudioM4a,
-                output_dir: Some(PathBuf::from("/tmp/out")),
+                opts: DownloadCliOpts {
+                    output_dir: Some(PathBuf::from("/tmp/out")),
+                    ..DownloadCliOpts::default()
+                },
             }
         );
         assert_eq!(
@@ -2408,9 +3277,12 @@ mod tests {
             ]))
             .unwrap(),
             CliAction::Download {
-                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                urls: vec!["https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()],
                 preset: QualityPreset::AudioMp3,
-                output_dir: Some(PathBuf::from("/tmp/smart")),
+                opts: DownloadCliOpts {
+                    output_dir: Some(PathBuf::from("/tmp/smart")),
+                    ..DownloadCliOpts::default()
+                },
             }
         );
         assert!(parse_args(&args(&["download", "https://youtu.be/dQw4w9WgXcQ", "-o"])).is_err());
@@ -2418,8 +3290,8 @@ mod tests {
 
     #[test]
     fn rejects_invalid_preset_and_feed_category() {
-        let err = parse_preset("flac").unwrap_err().to_string();
-        assert!(err.contains("flac"));
+        let err = parse_preset("ogg").unwrap_err().to_string();
+        assert!(err.contains("ogg"));
         assert!(err.contains("1080p"));
         assert!(err.contains("mp3"));
 
@@ -2435,25 +3307,25 @@ mod tests {
         assert_eq!(
             parse_args(&args(&["https://youtu.be/dQw4w9WgXcQ"])).unwrap(),
             CliAction::Download {
-                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                urls: vec!["https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()],
                 preset: QualityPreset::Video1080p,
-                output_dir: None,
+                opts: DownloadCliOpts::default(),
             }
         );
         assert_eq!(
             parse_args(&args(&["https://youtu.be/dQw4w9WgXcQ", "mp3"])).unwrap(),
             CliAction::Download {
-                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                urls: vec!["https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()],
                 preset: QualityPreset::AudioMp3,
-                output_dir: None,
+                opts: DownloadCliOpts::default(),
             }
         );
         assert_eq!(
             parse_args(&args(&["https://www.tiktok.com/@user/video/123"])).unwrap(),
             CliAction::Download {
-                url: "https://www.tiktok.com/@user/video/123".to_string(),
+                urls: vec!["https://www.tiktok.com/@user/video/123".to_string()],
                 preset: QualityPreset::Video1080p,
-                output_dir: None,
+                opts: DownloadCliOpts::default(),
             }
         );
         assert_eq!(
@@ -2477,7 +3349,171 @@ mod tests {
         assert_eq!(parse_preset("480p").unwrap(), QualityPreset::Video480p);
         assert_eq!(parse_preset("mp3").unwrap(), QualityPreset::AudioMp3);
         assert_eq!(parse_preset("m4a").unwrap(), QualityPreset::AudioM4a);
+        assert_eq!(parse_preset("opus").unwrap(), QualityPreset::AudioOpus);
+        assert_eq!(parse_preset("flac").unwrap(), QualityPreset::AudioFlac);
+        assert_eq!(parse_preset("wav").unwrap(), QualityPreset::AudioWav);
         assert!(parse_preset("unknown").is_err());
+    }
+
+    #[test]
+    fn parses_phase_a_and_b_download_commands_and_flags() {
+        let action = parse_args(&args(&[
+            "dl",
+            "https://example.com/a",
+            "https://example.com/b",
+            "-f",
+            "137",
+            "-j",
+            "4",
+            "--fragments",
+            "8",
+            "--dry-run",
+            "--json",
+            "--quiet",
+            "--no-progress",
+            "--print-path",
+            "--continue-on-error",
+            "--cookies",
+            "/tmp/cookies.txt",
+            "--clip",
+            "01:00-02:00",
+            "--subs",
+            "en,ar",
+            "--embed-metadata",
+            "--embed-thumb",
+            "--embed-chapters",
+            "--sponsorblock",
+            "remove",
+            "--limit-rate",
+            "5M",
+            "--proxy",
+            "http://127.0.0.1:8080",
+            "--audio-lang",
+            "ar",
+            "--archive",
+            "/tmp/archive.txt",
+            "--ytdlp",
+            "/usr/local/bin/yt-dlp",
+        ]))
+        .unwrap();
+        match action {
+            CliAction::Download { urls, preset, opts } => {
+                assert_eq!(urls, vec!["https://example.com/a", "https://example.com/b"]);
+                assert_eq!(preset, QualityPreset::CustomFormat("137".into()));
+                assert_eq!(opts.concurrency, Some(4));
+                assert_eq!(opts.fragments, Some(8));
+                assert!(opts.dry_run);
+                assert!(opts.json);
+                assert!(opts.quiet);
+                assert!(opts.no_progress);
+                assert!(opts.print_path);
+                assert!(opts.continue_on_error);
+                assert_eq!(opts.tools.ytdlp, Some(PathBuf::from("/usr/local/bin/yt-dlp")));
+                assert_eq!(
+                    opts.engine_opts.cookies_file,
+                    Some(PathBuf::from("/tmp/cookies.txt"))
+                );
+                assert_eq!(opts.engine_opts.clip_section.as_deref(), Some("01:00-02:00"));
+                assert!(opts.engine_opts.embed_subs);
+                assert_eq!(opts.engine_opts.sub_langs.as_deref(), Some("en,ar"));
+                assert!(opts.engine_opts.embed_metadata);
+                assert!(opts.engine_opts.embed_thumbnail);
+                assert!(opts.engine_opts.embed_chapters);
+                assert_eq!(opts.engine_opts.sponsorblock, Some(SponsorBlockMode::Remove));
+                assert_eq!(opts.engine_opts.limit_rate.as_deref(), Some("5M"));
+                assert_eq!(opts.engine_opts.proxy.as_deref(), Some("http://127.0.0.1:8080"));
+                assert_eq!(opts.engine_opts.audio_lang.as_deref(), Some("ar"));
+                assert_eq!(
+                    opts.engine_opts.archive_file,
+                    Some(PathBuf::from("/tmp/archive.txt"))
+                );
+            }
+            other => panic!("expected Download, got {other:?}"),
+        }
+
+        let audio = parse_args(&args(&["audio", "https://example.com/a", "opus"])).unwrap();
+        assert!(matches!(
+            audio,
+            CliAction::Download {
+                preset: QualityPreset::AudioOpus,
+                ..
+            }
+        ));
+
+        let batch = parse_args(&args(&["batch", "-", "-j", "3", "--audio-format", "flac"])).unwrap();
+        assert!(matches!(
+            batch,
+            CliAction::Batch {
+                ref source,
+                preset: QualityPreset::AudioFlac,
+                ..
+            } if source == "-"
+        ));
+
+        let pl = parse_args(&args(&[
+            "download-playlist",
+            "PL123",
+            "--limit",
+            "5",
+            "--subfolder",
+            "-p",
+            "720p",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            pl,
+            CliAction::DownloadPlaylist {
+                ref target,
+                preset: QualityPreset::Video720p,
+                ..
+            } if target == "PL123"
+        ));
+
+        let ch = parse_args(&args(&[
+            "download-channel",
+            "@rustlang",
+            "--pages",
+            "2",
+            "--subfolder",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            ch,
+            CliAction::DownloadChannel { ref target, .. } if target == "@rustlang"
+        ));
+
+        let pr = parse_args(&args(&[
+            "probe",
+            "https://example.com/v",
+            "--json",
+            "--video",
+            "--verbose",
+            "--cookies-from-browser",
+            "chrome",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            pr,
+            CliAction::Probe { ref url, ref opts }
+                if url == "https://example.com/v"
+                    && opts.json
+                    && opts.video_only
+                    && opts.verbose
+                    && opts.download_opts.cookies_from_browser.as_deref() == Some("chrome")
+        ));
+
+        assert_eq!(parse_args(&args(&["presets"])).unwrap(), CliAction::Presets);
+        assert_eq!(
+            parse_args(&args(&["download", "--help"])).unwrap(),
+            CliAction::HelpTopic(HelpTopic::Download)
+        );
+        assert_eq!(
+            parse_args(&args(&["probe", "-h"])).unwrap(),
+            CliAction::HelpTopic(HelpTopic::Probe)
+        );
+        assert!(parse_args(&args(&["probe", "https://example.com/v", "--video", "--audio"])).is_err());
+        assert!(parse_args(&args(&["dl", "https://example.com/v", "-j", "9"])).is_err());
+        assert!(parse_args(&args(&["dl", "https://example.com/v", "--fragments", "0"])).is_err());
     }
 
     #[test]

@@ -628,6 +628,7 @@ impl AppShell {
                 thumbnail_url: card.thumbnail_url.clone(),
                 preset,
                 output_dir: None,
+                options: Default::default(),
             },
             cx,
         );

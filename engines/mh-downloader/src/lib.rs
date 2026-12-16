@@ -17,10 +17,10 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Notify, RwLock, broadcast, watch};
 
-use runner::{ProgressTick, RunOutcome, run_ytdlp_download};
+use runner::{ProgressTick, RunOutcome, run_ytdlp_download_with_options};
 use types::{
-    DownloadError, DownloadEvent, DownloadJob, DownloadRequest, DownloaderConfig, JobStatus,
-    ProbedMedia,
+    DownloadError, DownloadEvent, DownloadJob, DownloadOptions, DownloadRequest, DownloaderConfig,
+    JobStatus, ProbedMedia,
 };
 
 /// Cancellation handle for running jobs, re-exported so callers do
@@ -215,13 +215,23 @@ impl DownloadEngine {
     /// Probe a URL's metadata and formats with the configured
     /// yt-dlp.
     pub async fn probe(&self, url: &str) -> Result<ProbedMedia, DownloadError> {
+        self.probe_with_options(url, &DownloadOptions::default())
+            .await
+    }
+
+    /// Probe a URL's metadata and formats with auth/network options.
+    pub async fn probe_with_options(
+        &self,
+        url: &str,
+        options: &DownloadOptions,
+    ) -> Result<ProbedMedia, DownloadError> {
         let (ytdlp, deno) = {
             let config = self.config.read().await;
             (config.ytdlp_path.clone(), config.deno_path.clone())
         };
         let ytdlp = ytdlp
             .ok_or_else(|| DownloadError::MissingYtDlp("yt-dlp path is not configured".into()))?;
-        probe::probe_url(&ytdlp, deno.as_deref(), url).await
+        probe::probe_url_with_options(&ytdlp, deno.as_deref(), url, options).await
     }
 
     /// Validate and queue a download, broadcasting the queued job
@@ -494,12 +504,13 @@ impl DownloadEngine {
             }
         };
 
-        let outcome = run_ytdlp_download(
+        let outcome = run_ytdlp_download_with_options(
             &ytdlp_path,
             config.ffmpeg_path.as_deref(),
             config.deno_path.as_deref(),
             &job.url,
             &job.preset,
+            &job.options,
             &job.output_dir,
             config.concurrent_fragments,
             token.clone(),
@@ -575,6 +586,7 @@ mod tests {
             thumbnail_url: String::new(),
             preset: QualityPreset::Video720p,
             output_dir: None,
+            options: DownloadOptions::default(),
         }
     }
 

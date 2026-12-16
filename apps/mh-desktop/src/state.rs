@@ -321,6 +321,7 @@ fn stored_to_job(stored: &StoredDownload, fallback_dir: &Path) -> DownloadJob {
         eta_secs: None,
         output_path,
         error: stored.error_message.clone(),
+        options: Default::default(),
     }
 }
 
@@ -371,6 +372,7 @@ mod tests {
             eta_secs: Some(10),
             output_path: None,
             error: None,
+            options: Default::default(),
         };
         state.upsert_job(job.clone());
         assert_eq!(state.active_download_count(), 1);

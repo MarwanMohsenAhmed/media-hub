@@ -337,6 +337,7 @@ fn render_watch_ready(
             thumbnail_url: card.thumbnail_url.clone(),
             preset,
             output_dir: None,
+            options: Default::default(),
         }
     };
     let presets = preset_buttons(shell, theme, strings, cx, make_request.clone());
@@ -709,6 +710,7 @@ pub fn render_external(shell: &mut AppShell, url: &str, cx: &mut Context<AppShel
                                 thumbnail_url: String::new(),
                                 preset: QualityPreset::BestMp4,
                                 output_dir: None,
+                                options: Default::default(),
                             },
                             cx,
                         );
@@ -727,6 +729,7 @@ pub fn render_external(shell: &mut AppShell, url: &str, cx: &mut Context<AppShel
                     thumbnail_url: media.thumbnail_url.clone(),
                     preset,
                     output_dir: None,
+                    options: Default::default(),
                 }
             };
             let presets = preset_buttons(shell, theme, strings, cx, make_request.clone());

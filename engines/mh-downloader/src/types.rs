@@ -80,14 +80,18 @@ fn default_output_dir() -> PathBuf {
 /// Normal-user quality choices. The capped presets are
 /// compatibility-first (H.264 before H.265 before anything else);
 /// `BestMp4` is maximum quality regardless of codec.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualityPreset {
     BestMp4,
+    #[default]
     Video1080p,
     Video720p,
     Video480p,
     AudioMp3,
     AudioM4a,
+    AudioOpus,
+    AudioFlac,
+    AudioWav,
     CustomFormat(String),
 }
 
@@ -112,6 +116,9 @@ impl QualityPreset {
             QualityPreset::Video480p => "video_480p".to_string(),
             QualityPreset::AudioMp3 => "audio_mp3".to_string(),
             QualityPreset::AudioM4a => "audio_m4a".to_string(),
+            QualityPreset::AudioOpus => "audio_opus".to_string(),
+            QualityPreset::AudioFlac => "audio_flac".to_string(),
+            QualityPreset::AudioWav => "audio_wav".to_string(),
             QualityPreset::CustomFormat(id) => format!("custom:{id}"),
         }
     }
@@ -126,6 +133,9 @@ impl QualityPreset {
             "video_480p" => QualityPreset::Video480p,
             "audio_mp3" => QualityPreset::AudioMp3,
             "audio_m4a" => QualityPreset::AudioM4a,
+            "audio_opus" => QualityPreset::AudioOpus,
+            "audio_flac" => QualityPreset::AudioFlac,
+            "audio_wav" => QualityPreset::AudioWav,
             other => match other.strip_prefix("custom:") {
                 Some(id) if !id.is_empty() => QualityPreset::CustomFormat(id.to_string()),
                 _ => QualityPreset::Video1080p,
@@ -142,12 +152,22 @@ impl QualityPreset {
             QualityPreset::Video480p => "480p (MP4)".to_string(),
             QualityPreset::AudioMp3 => "Audio Only (MP3)".to_string(),
             QualityPreset::AudioM4a => "Audio Only (M4A)".to_string(),
+            QualityPreset::AudioOpus => "Audio Only (Opus)".to_string(),
+            QualityPreset::AudioFlac => "Audio Only (FLAC)".to_string(),
+            QualityPreset::AudioWav => "Audio Only (WAV)".to_string(),
             QualityPreset::CustomFormat(id) => format!("Custom format {id}"),
         }
     }
 
     pub fn is_audio_only(&self) -> bool {
-        matches!(self, QualityPreset::AudioMp3 | QualityPreset::AudioM4a)
+        matches!(
+            self,
+            QualityPreset::AudioMp3
+                | QualityPreset::AudioM4a
+                | QualityPreset::AudioOpus
+                | QualityPreset::AudioFlac
+                | QualityPreset::AudioWav
+        )
     }
 
     /// Clean `yt-dlp -f` selector with safe fallbacks.
@@ -163,6 +183,9 @@ impl QualityPreset {
             QualityPreset::Video720p => capped_selector(720),
             QualityPreset::Video480p => capped_selector(480),
             QualityPreset::AudioMp3 | QualityPreset::AudioM4a => "ba[ext=m4a]/ba/b".to_string(),
+            QualityPreset::AudioOpus | QualityPreset::AudioFlac | QualityPreset::AudioWav => {
+                "ba/b".to_string()
+            }
             QualityPreset::CustomFormat(id) => {
                 if id.contains('+') || id.contains('/') {
                     id.clone()
@@ -188,8 +211,38 @@ fn capped_selector(height: u32) -> String {
     )
 }
 
+/// SponsorBlock action during post-processing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SponsorBlockMode {
+    Mark,
+    Remove,
+}
+
+/// Optional advanced download settings. All fields default to off/unset
+/// so existing callers and persisted jobs remain backwards-compatible.
+///
+/// Security note: cookie file contents must never be read or logged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DownloadOptions {
+    pub cookies_file: Option<PathBuf>,
+    pub cookies_from_browser: Option<String>,
+    pub clip_section: Option<String>,
+    pub embed_subs: bool,
+    pub sub_langs: Option<String>,
+    pub embed_metadata: bool,
+    pub embed_thumbnail: bool,
+    pub embed_chapters: bool,
+    pub sponsorblock: Option<SponsorBlockMode>,
+    pub limit_rate: Option<String>,
+    pub proxy: Option<String>,
+    pub audio_lang: Option<String>,
+    pub archive_file: Option<PathBuf>,
+}
+
 /// One download the user asked for.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DownloadRequest {
     pub url: String,
     pub title: String,
@@ -197,6 +250,8 @@ pub struct DownloadRequest {
     pub thumbnail_url: String,
     pub preset: QualityPreset,
     pub output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub options: DownloadOptions,
 }
 
 /// Lifecycle state of a download job.
@@ -257,6 +312,8 @@ pub struct DownloadJob {
     pub eta_secs: Option<u64>,
     pub output_path: Option<PathBuf>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub options: DownloadOptions,
 }
 
 impl DownloadJob {
@@ -278,6 +335,7 @@ impl DownloadJob {
             eta_secs: None,
             output_path: None,
             error: None,
+            options: request.options.clone(),
         }
     }
 
@@ -379,6 +437,9 @@ mod tests {
             QualityPreset::Video480p,
             QualityPreset::AudioMp3,
             QualityPreset::AudioM4a,
+            QualityPreset::AudioOpus,
+            QualityPreset::AudioFlac,
+            QualityPreset::AudioWav,
             QualityPreset::CustomFormat("137+140".to_string()),
         ];
         for preset in presets {
@@ -468,5 +529,31 @@ mod tests {
         assert_eq!(config.max_concurrent, 3);
         assert_eq!(config.concurrent_fragments, 4);
         assert!(config.ytdlp_path.is_none());
+    }
+
+    #[test]
+    fn download_job_from_json_defaults_missing_options() {
+        let legacy_json = r#"{
+            "id": "job-1",
+            "url": "https://example.com/v",
+            "title": "Legacy",
+            "channel_name": "Ch",
+            "thumbnail_url": "",
+            "preset": "Video1080p",
+            "output_dir": "/tmp",
+            "status": "Paused",
+            "progress": 0.5,
+            "downloaded_bytes": 500,
+            "total_bytes": 1000,
+            "speed_bps": 0,
+            "eta_secs": null,
+            "output_path": null,
+            "error": null
+        }"#;
+        let job = DownloadJob::from_json(legacy_json).expect("legacy JSON parses");
+        assert_eq!(job.options, DownloadOptions::default());
+        assert!(QualityPreset::AudioOpus.is_audio_only());
+        assert!(QualityPreset::AudioFlac.is_audio_only());
+        assert!(QualityPreset::AudioWav.is_audio_only());
     }
 }

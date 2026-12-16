@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
-use crate::types::{DownloadError, QualityPreset};
+use crate::types::{DownloadError, DownloadOptions, QualityPreset, SponsorBlockMode};
 
 /// Process-tree isolation and cleanup so cancelling or timing out a
 /// `yt-dlp` subprocess also terminates spawned children (`ffmpeg`,
@@ -483,17 +483,196 @@ fn available_space(_path: &Path) -> Option<u64> {
     None
 }
 
-/// Strip noisy URL query strings from an error message so signed
-/// media URLs do not flood the UI.
+/// Strip noisy URL query strings and sensitive auth/cookie headers
+/// from an error message so signed URLs or credentials never leak.
 fn clean_error_message(message: &str) -> String {
+    let mut redact_next = false;
     message
         .split_whitespace()
-        .map(|token| match token.find('?') {
-            Some(index) if token.contains("://") => &token[..index],
-            _ => token,
+        .map(|token| {
+            let lower = token.to_ascii_lowercase();
+            if redact_next {
+                if lower == "bearer" || lower == "basic" {
+                    return "[redacted]";
+                }
+                redact_next = false;
+                return "[redacted]";
+            }
+            if lower == "cookie:" || lower == "authorization:" {
+                redact_next = true;
+                return token;
+            }
+            if lower.starts_with("cookie=") || lower.starts_with("authorization=") {
+                return "[redacted]";
+            }
+            match token.find('?') {
+                Some(index) if token.contains("://") => &token[..index],
+                _ => token,
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn sanitize_lang_tag(lang: &str) -> Option<String> {
+    let clean: String = lang
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Resolve the `yt-dlp -f` selector for a preset, optionally
+/// preferring a specific audio language track (e.g. `en`, `ar`,
+/// `orig`) over auto-dubs while keeping full fallbacks.
+pub fn resolve_format_selector(preset: &QualityPreset, audio_lang: Option<&str>) -> String {
+    let base = preset.ytdlp_format_selector();
+    let Some(lang) = audio_lang.and_then(sanitize_lang_tag) else {
+        return base;
+    };
+    match preset {
+        QualityPreset::BestMp4 => {
+            format!("bv*[ext=mp4]+ba[ext=m4a][language^={lang}]/bv*+ba[language^={lang}]/{base}")
+        }
+        QualityPreset::Video1080p => format!(
+            "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a][language^={lang}]/             bv*[height<=1080][vcodec^=avc1]+ba[language^={lang}]/{base}"
+        ),
+        QualityPreset::Video720p => format!(
+            "bv*[height<=720][vcodec^=avc1]+ba[ext=m4a][language^={lang}]/             bv*[height<=720][vcodec^=avc1]+ba[language^={lang}]/{base}"
+        ),
+        QualityPreset::Video480p => format!(
+            "bv*[height<=480][vcodec^=avc1]+ba[ext=m4a][language^={lang}]/             bv*[height<=480][vcodec^=avc1]+ba[language^={lang}]/{base}"
+        ),
+        QualityPreset::AudioMp3 | QualityPreset::AudioM4a => {
+            format!("ba[ext=m4a][language^={lang}]/ba[language^={lang}]/{base}")
+        }
+        QualityPreset::AudioOpus | QualityPreset::AudioFlac | QualityPreset::AudioWav => {
+            format!("ba[language^={lang}]/{base}")
+        }
+        QualityPreset::CustomFormat(_) => base,
+    }
+}
+
+/// Build the preset + [`DownloadOptions`] arguments for `yt-dlp`.
+/// Pure and offline-testable; never reads or logs cookie contents.
+pub fn build_option_args(preset: &QualityPreset, options: &DownloadOptions) -> Vec<String> {
+    let mut args = Vec::new();
+    args.push("-f".to_string());
+    args.push(resolve_format_selector(preset, options.audio_lang.as_deref()));
+
+    match preset {
+        QualityPreset::AudioMp3 => {
+            args.extend(["-x", "--audio-format", "mp3", "--audio-quality", "0"].map(str::to_string));
+        }
+        QualityPreset::AudioM4a => {
+            args.extend(["-x", "--audio-format", "m4a", "--audio-quality", "0"].map(str::to_string));
+        }
+        QualityPreset::AudioOpus => {
+            args.extend(["-x", "--audio-format", "opus", "--audio-quality", "0"].map(str::to_string));
+        }
+        QualityPreset::AudioFlac => {
+            args.extend(["-x", "--audio-format", "flac", "--audio-quality", "0"].map(str::to_string));
+        }
+        QualityPreset::AudioWav => {
+            args.extend(["-x", "--audio-format", "wav", "--audio-quality", "0"].map(str::to_string));
+        }
+        _ => {
+            args.extend(["--merge-output-format", "mp4"].map(str::to_string));
+        }
+    }
+
+    if let Some(cookies_file) = &options.cookies_file {
+        args.push("--cookies".to_string());
+        args.push(cookies_file.to_string_lossy().into_owned());
+    } else if let Some(browser) = options
+        .cookies_from_browser
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        args.push("--cookies-from-browser".to_string());
+        args.push(browser.to_string());
+    }
+
+    if let Some(section) = options
+        .clip_section
+        .as_deref()
+        .map(str::trim)
+        .filter(|sec| !sec.is_empty())
+    {
+        let normalized = if section.starts_with('*') {
+            section.to_string()
+        } else {
+            format!("*{section}")
+        };
+        args.push("--download-sections".to_string());
+        args.push(normalized);
+        args.push("--force-keyframes-at-cuts".to_string());
+    }
+
+    if options.embed_subs || options.sub_langs.as_deref().is_some_and(|l| !l.trim().is_empty()) {
+        args.push("--embed-subs".to_string());
+        if let Some(langs) = options
+            .sub_langs
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            args.push("--sub-langs".to_string());
+            args.push(langs.to_string());
+        }
+    }
+
+    if options.embed_metadata {
+        args.push("--embed-metadata".to_string());
+    }
+    if options.embed_thumbnail {
+        args.push("--embed-thumbnail".to_string());
+    }
+    if options.embed_chapters {
+        args.push("--embed-chapters".to_string());
+    }
+
+    if let Some(mode) = options.sponsorblock {
+        match mode {
+            SponsorBlockMode::Mark => {
+                args.push("--sponsorblock-mark".to_string());
+                args.push("all".to_string());
+            }
+            SponsorBlockMode::Remove => {
+                args.push("--sponsorblock-remove".to_string());
+                args.push("all".to_string());
+            }
+        }
+    }
+
+    if let Some(rate) = options
+        .limit_rate
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        args.push("--limit-rate".to_string());
+        args.push(rate.to_string());
+    }
+
+    if let Some(proxy) = options
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        args.push("--proxy".to_string());
+        args.push(proxy.to_string());
+    }
+
+    if let Some(archive) = &options.archive_file {
+        args.push("--download-archive".to_string());
+        args.push(archive.to_string_lossy().into_owned());
+    }
+
+    args
 }
 
 /// Extract the clean `ERROR:` line from drained stderr.
@@ -519,6 +698,7 @@ fn extract_error(stderr: &str) -> String {
 /// extraction starts. Cancelling kills the process tree and returns
 /// [`RunOutcome::Cancelled`], leaving the `.part` file intact so
 /// a later run resumes with `--continue`.
+/// Run one download with default [`DownloadOptions`].
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ytdlp_download<FMerging, FutMerging>(
     ytdlp_path: &Path,
@@ -526,6 +706,41 @@ pub async fn run_ytdlp_download<FMerging, FutMerging>(
     deno_path: Option<&Path>,
     url: &str,
     preset: &QualityPreset,
+    output_dir: &Path,
+    concurrent_fragments: u8,
+    cancel: CancellationToken,
+    on_progress: impl FnMut(ProgressTick) + Send,
+    on_merging: FMerging,
+) -> Result<RunOutcome, DownloadError>
+where
+    FMerging: FnMut(f32) -> FutMerging + Send,
+    FutMerging: std::future::Future<Output = ()> + Send,
+{
+    run_ytdlp_download_with_options(
+        ytdlp_path,
+        ffmpeg_path,
+        deno_path,
+        url,
+        preset,
+        &DownloadOptions::default(),
+        output_dir,
+        concurrent_fragments,
+        cancel,
+        on_progress,
+        on_merging,
+    )
+    .await
+}
+
+/// Run one download with explicit [`DownloadOptions`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ytdlp_download_with_options<FMerging, FutMerging>(
+    ytdlp_path: &Path,
+    ffmpeg_path: Option<&Path>,
+    deno_path: Option<&Path>,
+    url: &str,
+    preset: &QualityPreset,
+    options: &DownloadOptions,
     output_dir: &Path,
     concurrent_fragments: u8,
     cancel: CancellationToken,
@@ -571,18 +786,7 @@ where
         "-o",
     ]);
     cmd.arg(output_dir.join("%(title).120B [%(id)s].%(ext)s"));
-    cmd.arg("-f").arg(preset.ytdlp_format_selector());
-    match preset {
-        QualityPreset::AudioMp3 => {
-            cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
-        }
-        QualityPreset::AudioM4a => {
-            cmd.args(["-x", "--audio-format", "m4a", "--audio-quality", "0"]);
-        }
-        _ => {
-            cmd.args(["--merge-output-format", "mp4"]);
-        }
-    }
+    cmd.args(build_option_args(preset, options));
     if let Some(parent) = ffmpeg_path
         .and_then(|ffmpeg| ffmpeg.parent())
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -889,5 +1093,66 @@ mod tests {
             RunOutcome::Cancelled => panic!("unexpected cancellation"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_option_args_wires_all_advanced_options_and_audio_formats() {
+        let opts = DownloadOptions {
+            cookies_file: Some(PathBuf::from("/tmp/cookies.txt")),
+            cookies_from_browser: Some("chrome".into()),
+            clip_section: Some("01:15-02:30".into()),
+            embed_subs: true,
+            sub_langs: Some("en,ar".into()),
+            embed_metadata: true,
+            embed_thumbnail: true,
+            embed_chapters: true,
+            sponsorblock: Some(SponsorBlockMode::Remove),
+            limit_rate: Some("5M".into()),
+            proxy: Some("socks5://127.0.0.1:1080".into()),
+            audio_lang: Some("ar".into()),
+            archive_file: Some(PathBuf::from("/tmp/archive.txt")),
+        };
+        let args = build_option_args(&QualityPreset::Video1080p, &opts);
+        assert!(args.windows(2).any(|w| w[0] == "-f" && w[1].contains("[language^=ar]")));
+        // cookies_file takes precedence over cookies_from_browser
+        assert!(args.windows(2).any(|w| w == ["--cookies", "/tmp/cookies.txt"]));
+        assert!(!args.iter().any(|a| a == "--cookies-from-browser"));
+        assert!(args.windows(2).any(|w| w == ["--download-sections", "*01:15-02:30"]));
+        assert!(args.iter().any(|a| a == "--force-keyframes-at-cuts"));
+        assert!(args.iter().any(|a| a == "--embed-subs"));
+        assert!(args.windows(2).any(|w| w == ["--sub-langs", "en,ar"]));
+        assert!(args.iter().any(|a| a == "--embed-metadata"));
+        assert!(args.iter().any(|a| a == "--embed-thumbnail"));
+        assert!(args.iter().any(|a| a == "--embed-chapters"));
+        assert!(args.windows(2).any(|w| w == ["--sponsorblock-remove", "all"]));
+        assert!(args.windows(2).any(|w| w == ["--limit-rate", "5M"]));
+        assert!(args.windows(2).any(|w| w == ["--proxy", "socks5://127.0.0.1:1080"]));
+        assert!(args.windows(2).any(|w| w == ["--download-archive", "/tmp/archive.txt"]));
+
+        // Browser cookies + SponsorBlock Mark + Opus/FLAC/WAV audio presets
+        let browser_opts = DownloadOptions {
+            cookies_from_browser: Some("firefox".into()),
+            sponsorblock: Some(SponsorBlockMode::Mark),
+            ..DownloadOptions::default()
+        };
+        for (preset, fmt) in [
+            (QualityPreset::AudioOpus, "opus"),
+            (QualityPreset::AudioFlac, "flac"),
+            (QualityPreset::AudioWav, "wav"),
+        ] {
+            let a = build_option_args(&preset, &browser_opts);
+            assert!(a.windows(2).any(|w| w == ["--audio-format", fmt]));
+            assert!(a.windows(2).any(|w| w == ["--cookies-from-browser", "firefox"]));
+            assert!(a.windows(2).any(|w| w == ["--sponsorblock-mark", "all"]));
+        }
+    }
+
+    #[test]
+    fn clean_error_message_redacts_cookie_and_auth_headers() {
+        let raw = "ERROR: HTTP 403 Cookie: SESSION=supersecret Authorization: Bearer tok123 https://x.com/v?sig=1";
+        let cleaned = extract_error(raw);
+        assert!(!cleaned.contains("supersecret"));
+        assert!(!cleaned.contains("tok123"));
+        assert!(!cleaned.contains("sig=1"));
     }
 }
