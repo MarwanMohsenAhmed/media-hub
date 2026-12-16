@@ -4,18 +4,25 @@
 //! prints results.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use mh_downloader::DownloadEngine;
 use mh_downloader::types::{
-    DownloadRequest, DownloaderConfig, JobStatus, QualityPreset, format_bytes, format_speed,
+    DownloadJob, DownloadRequest, DownloaderConfig, JobStatus, QualityPreset, format_bytes,
+    format_speed,
 };
 use mh_router::RouteIntent;
-use mh_tools::{InstallProgress, ToolInfo, ToolKind, ToolManager};
+use mh_tools::{
+    InstallProgress, ToolInfo, ToolKind, ToolManager, ToolStatus, ToolchainSnapshot,
+};
 use mh_youtube::{
     FeedCategory, SearchFilter, SearchItem, VideoCard, YouTubeConfig, YouTubeEngine,
     format_duration,
 };
+
+const VALID_PRESETS: &str = "1080p, best, 720p, 480p, mp3, m4a";
+const VALID_CATEGORIES: &str = "trending, music, gaming, tech, news, sports, education";
 
 /// One parsed command-line action. Pure data so parsing and
 /// smart routing are unit-testable offline.
@@ -26,19 +33,24 @@ enum CliAction {
     Feed(FeedCategory),
     Search(String),
     Probe(String),
-    Download { url: String, preset: QualityPreset },
+    Download {
+        url: String,
+        preset: QualityPreset,
+        output_dir: Option<PathBuf>,
+    },
+    Version,
     Help,
 }
 
-fn parse_preset(alias: &str) -> QualityPreset {
+fn parse_preset(alias: &str) -> Result<QualityPreset> {
     match alias.to_ascii_lowercase().as_str() {
-        "best" => QualityPreset::BestMp4,
-        "720p" => QualityPreset::Video720p,
-        "480p" => QualityPreset::Video480p,
-        "mp3" => QualityPreset::AudioMp3,
-        "m4a" => QualityPreset::AudioM4a,
-        // "1080p" and anything unknown: the safe default.
-        _ => QualityPreset::Video1080p,
+        "1080p" => Ok(QualityPreset::Video1080p),
+        "best" => Ok(QualityPreset::BestMp4),
+        "720p" => Ok(QualityPreset::Video720p),
+        "480p" => Ok(QualityPreset::Video480p),
+        "mp3" => Ok(QualityPreset::AudioMp3),
+        "m4a" => Ok(QualityPreset::AudioM4a),
+        other => bail!("unknown preset '{other}'. Valid presets: {VALID_PRESETS}"),
     }
 }
 
@@ -55,55 +67,130 @@ fn parse_feed_category(name: &str) -> Option<FeedCategory> {
     }
 }
 
+/// Extract `-o`/`--output <dir>` options and remaining positional
+/// tokens from a slice of download arguments.
+fn extract_download_options(args: &[String]) -> Result<(Vec<String>, Option<PathBuf>)> {
+    let mut positional = Vec::new();
+    let mut output_dir: Option<PathBuf> = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-o" || arg == "--output" {
+            let Some(dir) = args.get(index + 1) else {
+                bail!("missing directory after {arg}");
+            };
+            if dir.trim().is_empty() {
+                bail!("missing directory after {arg}");
+            }
+            output_dir = Some(PathBuf::from(dir));
+            index += 2;
+        } else if let Some(dir) = arg.strip_prefix("--output=") {
+            if dir.trim().is_empty() {
+                bail!("missing directory after --output=");
+            }
+            output_dir = Some(PathBuf::from(dir));
+            index += 1;
+        } else {
+            positional.push(arg.clone());
+            index += 1;
+        }
+    }
+
+    Ok((positional, output_dir))
+}
+
 /// Parse arguments (without the program name) into an action.
 /// Unknown first arguments are smart-routed through `mh-router`:
-/// media URLs download at 1080p, plain text searches.
-fn parse_args(args: &[String]) -> CliAction {
+/// media URLs download (with optional trailing preset and `-o`/`--output`),
+/// plain text searches.
+fn parse_args(args: &[String]) -> Result<CliAction> {
     let Some(first) = args.first() else {
-        return CliAction::Help;
+        return Ok(CliAction::Help);
     };
     match first.to_ascii_lowercase().as_str() {
-        "doctor" => CliAction::Doctor,
-        "setup" => CliAction::Setup,
+        "doctor" => Ok(CliAction::Doctor),
+        "setup" => Ok(CliAction::Setup),
         "feed" => match args.get(1) {
-            None => CliAction::Feed(FeedCategory::Trending),
-            Some(name) => parse_feed_category(name)
-                .map(CliAction::Feed)
-                .unwrap_or(CliAction::Help),
+            None => Ok(CliAction::Feed(FeedCategory::Trending)),
+            Some(name) => match parse_feed_category(name) {
+                Some(category) => Ok(CliAction::Feed(category)),
+                None => bail!(
+                    "unknown feed category '{name}'. Valid categories: {VALID_CATEGORIES}"
+                ),
+            },
         },
         "search" => {
             let query = args[1..].join(" ");
             if query.trim().is_empty() {
-                CliAction::Help
+                Ok(CliAction::Help)
             } else {
-                CliAction::Search(query)
+                Ok(CliAction::Search(query))
             }
         }
         "probe" => match args.get(1) {
-            Some(url) => CliAction::Probe(url.clone()),
-            None => CliAction::Help,
+            Some(url) => Ok(CliAction::Probe(url.clone())),
+            None => Ok(CliAction::Help),
         },
-        "download" => match args.get(1) {
-            Some(url) => CliAction::Download {
-                url: url.clone(),
-                preset: args
-                    .get(2)
-                    .map(|alias| parse_preset(alias))
-                    .unwrap_or(QualityPreset::Video1080p),
-            },
-            None => CliAction::Help,
-        },
-        "help" | "--help" | "-h" => CliAction::Help,
-        _ => match mh_router::classify(&args.join(" ")) {
-            RouteIntent::YouTubeVideo { url, .. } | RouteIntent::ExternalMediaUrl { url, .. } => {
-                CliAction::Download {
-                    url,
-                    preset: QualityPreset::Video1080p,
-                }
+        "download" => {
+            let (positional, output_dir) = extract_download_options(&args[1..])?;
+            let Some(url) = positional.first() else {
+                return Ok(CliAction::Help);
+            };
+            let preset = match positional.get(1) {
+                Some(alias) => parse_preset(alias)?,
+                None => QualityPreset::Video1080p,
+            };
+            if positional.len() > 2 {
+                bail!(
+                    "unexpected extra argument '{}'. Usage: mh-cli download <url> [preset] [-o <dir>]",
+                    positional[2]
+                );
             }
-            RouteIntent::SearchQuery(query) => CliAction::Search(query),
-            _ => CliAction::Help,
-        },
+            Ok(CliAction::Download {
+                url: url.clone(),
+                preset,
+                output_dir,
+            })
+        }
+        "--version" | "-v" => Ok(CliAction::Version),
+        "help" | "--help" | "-h" => Ok(CliAction::Help),
+        _ => {
+            // Smart-route a direct media URL first so trailing `<preset>` and
+            // `-o`/`--output <dir>` tokens are preserved instead of turning
+            // `<url> <preset>` into a search query.
+            match mh_router::classify(first) {
+                RouteIntent::YouTubeVideo { url, .. }
+                | RouteIntent::ExternalMediaUrl { url, .. } => {
+                    let (positional, output_dir) = extract_download_options(&args[1..])?;
+                    let preset = match positional.first() {
+                        Some(alias) => parse_preset(alias)?,
+                        None => QualityPreset::Video1080p,
+                    };
+                    if positional.len() > 1 {
+                        bail!(
+                            "unexpected extra argument '{}'. Usage: mh-cli <url> [preset] [-o <dir>]",
+                            positional[1]
+                        );
+                    }
+                    Ok(CliAction::Download {
+                        url,
+                        preset,
+                        output_dir,
+                    })
+                }
+                _ => match mh_router::classify(&args.join(" ")) {
+                    RouteIntent::YouTubeVideo { url, .. }
+                    | RouteIntent::ExternalMediaUrl { url, .. } => Ok(CliAction::Download {
+                        url,
+                        preset: QualityPreset::Video1080p,
+                        output_dir: None,
+                    }),
+                    RouteIntent::SearchQuery(query) => Ok(CliAction::Search(query)),
+                    _ => Ok(CliAction::Help),
+                },
+            }
+        }
     }
 }
 
@@ -111,50 +198,66 @@ fn print_help() {
     println!(
         "MediaHub CLI\n\n\
          Usage:\n  \
-         mh-cli doctor                     Check yt-dlp, FFmpeg, and Deno\n  \
-         mh-cli setup                      Install any missing tools\n  \
-         mh-cli feed [category]            trending|music|gaming|tech|news|sports|education\n  \
-         mh-cli search <query...>          Search YouTube\n  \
-         mh-cli probe <url>                Show downloadable formats\n  \
-         mh-cli download <url> [preset]    1080p|best|720p|480p|mp3|m4a\n\n\
-         Smart routing: paste a media URL to download it, or plain text to search."
+         mh-cli doctor                                Check yt-dlp, FFmpeg, and Deno\n  \
+         mh-cli setup                                 Install missing or outdated tools\n  \
+         mh-cli feed [category]                       trending|music|gaming|tech|news|sports|education\n  \
+         mh-cli search <query...>                     Search YouTube\n  \
+         mh-cli probe <url>                           Show downloadable formats\n  \
+         mh-cli download <url> [preset] [-o <dir>]    1080p|best|720p|480p|mp3|m4a\n  \
+         mh-cli --version | -v                        Print CLI version\n\n\
+         Smart routing: paste a media URL [preset] [-o <dir>] to download, or plain text to search."
     );
 }
 
-fn print_tool_row(kind: ToolKind, info: Option<&ToolInfo>) {
+fn format_tool_row(kind: ToolKind, info: Option<&ToolInfo>) -> String {
     let (status, version, path, source) = match info {
-        Some(info) if info.is_ready() => (
-            "OK",
-            info.version.clone().unwrap_or_else(|| "-".to_string()),
-            info.path
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "-".to_string()),
-            if info.is_managed { "managed" } else { "system" },
-        ),
-        _ => ("MISSING", "-".to_string(), "-".to_string(), "-"),
+        Some(info) => {
+            let status = match info.status {
+                ToolStatus::Ready => "OK",
+                ToolStatus::Missing => "MISSING",
+                ToolStatus::Broken => "BROKEN",
+                ToolStatus::TimedOut => "TIMEOUT",
+            };
+            let version = info.version.clone().unwrap_or_else(|| "-".to_string());
+            let (path, source) = match &info.path {
+                Some(path) => (
+                    path.display().to_string(),
+                    if info.is_managed { "managed" } else { "system" },
+                ),
+                None => ("-".to_string(), "-"),
+            };
+            (status, version, path, source)
+        }
+        None => ("MISSING", "-".to_string(), "-".to_string(), "-"),
     };
-    println!(
+    format!(
         "{:<8} {:<8} {:<24} {:<8} {}",
         kind.display_name(),
         status,
         version,
         source,
         path
-    );
+    )
 }
 
-async fn doctor() -> Result<()> {
-    let snapshot = ToolManager::new_default().inspect_all().await;
+fn print_snapshot(snapshot: &ToolchainSnapshot) {
     println!(
         "{:<8} {:<8} {:<24} {:<8} Path",
         "Tool", "Status", "Version", "Source"
     );
-    print_tool_row(ToolKind::YtDlp, snapshot.ytdlp.as_ref());
-    print_tool_row(ToolKind::Ffmpeg, snapshot.ffmpeg.as_ref());
-    print_tool_row(ToolKind::Deno, snapshot.deno.as_ref());
+    println!("{}", format_tool_row(ToolKind::YtDlp, snapshot.ytdlp.as_ref()));
+    println!(
+        "{}",
+        format_tool_row(ToolKind::Ffmpeg, snapshot.ffmpeg.as_ref())
+    );
+    println!("{}", format_tool_row(ToolKind::Deno, snapshot.deno.as_ref()));
+}
+
+async fn doctor() -> Result<()> {
+    let snapshot = ToolManager::new_default().inspect_all().await;
+    print_snapshot(&snapshot);
     if !snapshot.all_ready() {
-        println!("\nSome tools are missing. Run `mh-cli setup` to install them.");
+        println!("\nSome tools are missing or not ready. Run `mh-cli setup` to fix them.");
     }
     Ok(())
 }
@@ -162,25 +265,58 @@ async fn doctor() -> Result<()> {
 async fn setup() -> Result<()> {
     let manager = ToolManager::new_default();
     let snapshot = manager.inspect_all().await;
-    let missing: Vec<ToolKind> = [
-        (ToolKind::YtDlp, &snapshot.ytdlp),
-        (ToolKind::Ffmpeg, &snapshot.ffmpeg),
-        (ToolKind::Deno, &snapshot.deno),
+
+    let (ytdlp_update, ffmpeg_update, deno_update) = tokio::join!(
+        async {
+            if snapshot.ytdlp.as_ref().is_some_and(ToolInfo::is_ready) {
+                manager.check_update(ToolKind::YtDlp).await.is_some()
+            } else {
+                false
+            }
+        },
+        async {
+            if snapshot.ffmpeg.as_ref().is_some_and(ToolInfo::is_ready) {
+                manager.check_update(ToolKind::Ffmpeg).await.is_some()
+            } else {
+                false
+            }
+        },
+        async {
+            if snapshot.deno.as_ref().is_some_and(ToolInfo::is_ready) {
+                manager.check_update(ToolKind::Deno).await.is_some()
+            } else {
+                false
+            }
+        },
+    );
+
+    let pending: Vec<ToolKind> = [
+        (ToolKind::YtDlp, &snapshot.ytdlp, ytdlp_update),
+        (ToolKind::Ffmpeg, &snapshot.ffmpeg, ffmpeg_update),
+        (ToolKind::Deno, &snapshot.deno, deno_update),
     ]
     .into_iter()
-    .filter(|(_, info)| !info.as_ref().is_some_and(ToolInfo::is_ready))
-    .map(|(kind, _)| kind)
+    .filter(|(_, info, has_update)| {
+        !info.as_ref().is_some_and(ToolInfo::is_ready) || *has_update
+    })
+    .map(|(kind, _, _)| kind)
     .collect();
-    if missing.is_empty() {
-        println!("All tools are already installed.");
-        return doctor().await;
+
+    if pending.is_empty() {
+        println!("All tools are already installed and up to date.");
+        print_snapshot(&snapshot);
+        return Ok(());
     }
-    for kind in missing {
+
+    for kind in pending {
         let (sender, receiver) = async_channel::unbounded::<InstallProgress>();
         let printer = tokio::spawn(async move {
+            let mut printed_any = false;
+            let mut ended_with_newline = false;
             while let Ok(progress) = receiver.recv().await {
+                printed_any = true;
                 print!(
-                    "\r{:<8} {:>3.0}% {}",
+                    "\r{:<8} {:>3.0}% {}\x1b[K",
                     progress.tool.display_name(),
                     progress.fraction * 100.0,
                     progress.message
@@ -188,15 +324,22 @@ async fn setup() -> Result<()> {
                 let _ = std::io::stdout().flush();
                 if progress.done {
                     println!();
+                    ended_with_newline = true;
+                } else {
+                    ended_with_newline = false;
                 }
             }
+            if printed_any && !ended_with_newline {
+                println!();
+            }
         });
-        let outcome = manager
-            .ensure_tool(kind, Some(sender), true)
-            .await
-            .with_context(|| format!("installing {}", kind.display_name()))?;
-        let info = outcome.info().clone();
+
+        let result = manager.ensure_tool(kind, Some(sender), true).await;
+        // Always drain and finish the progress printer cleanly before
+        // propagating any error so stderr never collides with `\r`.
         let _ = printer.await;
+        let outcome = result.with_context(|| format!("installing {}", kind.display_name()))?;
+        let info = outcome.info().clone();
         println!(
             "{} ready{}",
             kind.display_name(),
@@ -209,6 +352,10 @@ async fn setup() -> Result<()> {
 }
 
 fn print_videos(videos: &[VideoCard]) {
+    if videos.is_empty() {
+        println!("No videos found.");
+        return;
+    }
     for (index, video) in videos.iter().take(15).enumerate() {
         println!(
             "{:>2}. [{}] {}\n    {} · {}\n    {}",
@@ -245,27 +392,29 @@ async fn search(query: &str) -> Result<()> {
 }
 
 /// Build a download engine wired to the tools `mh-tools` finds,
-/// downloading into the current working directory.
-async fn download_engine() -> Result<DownloadEngine> {
+/// verifying upfront that `yt-dlp` is ready.
+async fn download_engine(output_dir: PathBuf) -> Result<DownloadEngine> {
     let snapshot = ToolManager::new_default().inspect_all().await;
-    let output_dir =
-        std::env::current_dir().unwrap_or_else(|_| DownloaderConfig::default().default_output_dir);
-    let ready_path = |info: &Option<ToolInfo>| {
-        info.as_ref()
-            .filter(|info| info.is_ready())
-            .and_then(|info| info.path.clone())
-    };
+    if snapshot.ytdlp_path().is_none() {
+        bail!("yt-dlp is not ready. Run `mh-cli setup` to install required tools.");
+    }
     Ok(DownloadEngine::new(DownloaderConfig {
-        ytdlp_path: ready_path(&snapshot.ytdlp),
-        ffmpeg_path: ready_path(&snapshot.ffmpeg),
-        deno_path: ready_path(&snapshot.deno),
+        ytdlp_path: snapshot.ytdlp_path().map(Path::to_path_buf),
+        ffmpeg_path: snapshot.ffmpeg_path().map(Path::to_path_buf),
+        deno_path: snapshot.deno_path().map(Path::to_path_buf),
         default_output_dir: output_dir,
         ..DownloaderConfig::default()
     }))
 }
 
+fn resolve_output_dir(output_dir: Option<PathBuf>) -> PathBuf {
+    output_dir.unwrap_or_else(|| {
+        std::env::current_dir().unwrap_or_else(|_| DownloaderConfig::default().default_output_dir)
+    })
+}
+
 async fn probe(url: &str) -> Result<()> {
-    let engine = download_engine().await?;
+    let engine = download_engine(resolve_output_dir(None)).await?;
     let media = engine.probe(url).await?;
     println!("{}", media.title);
     println!(
@@ -279,11 +428,85 @@ async fn probe(url: &str) -> Result<()> {
     Ok(())
 }
 
-async fn download(url: String, preset: QualityPreset) -> Result<()> {
-    let engine = download_engine().await?;
+/// Outcome of handling one `DownloadJob` state transition in the CLI.
+enum LoopAction {
+    Continue,
+    Done(Result<()>),
+}
+
+fn handle_status_transition(
+    status: JobStatus,
+    output_path: Option<&Path>,
+    error: Option<&str>,
+    printed_merging: &mut bool,
+) -> LoopAction {
+    match status {
+        JobStatus::Queued | JobStatus::Downloading => LoopAction::Continue,
+        JobStatus::Merging => {
+            if !*printed_merging {
+                *printed_merging = true;
+                println!("\nMerging with FFmpeg ...");
+            }
+            LoopAction::Continue
+        }
+        JobStatus::Completed => {
+            match output_path {
+                Some(path) => println!("\nDone: {}", path.display()),
+                None => println!("\nDone."),
+            }
+            LoopAction::Done(Ok(()))
+        }
+        JobStatus::Paused => {
+            println!("\nPaused. The partial file is kept; run the same command to resume.");
+            LoopAction::Done(Ok(()))
+        }
+        JobStatus::Cancelled => {
+            println!();
+            LoopAction::Done(Err(anyhow::anyhow!("download cancelled")))
+        }
+        JobStatus::Failed => {
+            println!();
+            LoopAction::Done(Err(anyhow::anyhow!(
+                "download failed: {}",
+                error.unwrap_or("unknown error")
+            )))
+        }
+    }
+}
+
+fn handle_job_update(job: DownloadJob, printed_merging: &mut bool) -> LoopAction {
+    if matches!(job.status, JobStatus::Downloading) {
+        let total = job
+            .total_bytes
+            .map(format_bytes)
+            .unwrap_or_else(|| "?".to_string());
+        let eta = job
+            .eta_secs
+            .map(|secs| format!("{secs}s"))
+            .unwrap_or_else(|| "?".to_string());
+        print!(
+            "\r{:>5.1}%  {} / {}  {}  ETA {}\x1b[K",
+            job.progress * 100.0,
+            format_bytes(job.downloaded_bytes),
+            total,
+            format_speed(job.speed_bps),
+            eta
+        );
+        let _ = std::io::stdout().flush();
+        return LoopAction::Continue;
+    }
+    handle_status_transition(
+        job.status,
+        job.output_path.as_deref(),
+        job.error.as_deref(),
+        printed_merging,
+    )
+}
+
+async fn download(url: String, preset: QualityPreset, output_dir: Option<PathBuf>) -> Result<()> {
+    let target_dir = resolve_output_dir(output_dir);
+    let engine = download_engine(target_dir.clone()).await?;
     let mut events = engine.subscribe();
-    let output_dir =
-        std::env::current_dir().unwrap_or_else(|_| DownloaderConfig::default().default_output_dir);
     let job = engine
         .enqueue(DownloadRequest {
             url,
@@ -291,10 +514,12 @@ async fn download(url: String, preset: QualityPreset) -> Result<()> {
             channel_name: String::new(),
             thumbnail_url: String::new(),
             preset,
-            output_dir: Some(output_dir),
+            output_dir: Some(target_dir),
         })
         .await?;
     println!("Downloading {} ...", job.url);
+    let mut printed_merging = false;
+
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -303,49 +528,43 @@ async fn download(url: String, preset: QualityPreset) -> Result<()> {
                 return Ok(());
             }
             event = events.recv() => {
-                let event = match event {
-                    Ok(event) => event,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(error) => bail!("event channel closed: {error}"),
-                };
-                if event.job.id != job.id {
-                    continue;
-                }
-                match event.job.status {
-                    JobStatus::Downloading => {
-                        let total = event.job.total_bytes
-                            .map(format_bytes)
-                            .unwrap_or_else(|| "?".to_string());
-                        let eta = event.job.eta_secs
-                            .map(|secs| format!("{secs}s"))
-                            .unwrap_or_else(|| "?".to_string());
-                        print!(
-                            "\r{:>5.1}%  {} / {}  {}  ETA {}   ",
-                            event.job.progress * 100.0,
-                            format_bytes(event.job.downloaded_bytes),
-                            total,
-                            format_speed(event.job.speed_bps),
-                            eta
-                        );
-                        let _ = std::io::stdout().flush();
-                    }
-                    JobStatus::Merging => {
-                        println!("\nMerging with FFmpeg ...");
-                    }
-                    JobStatus::Completed => {
-                        match &event.job.output_path {
-                            Some(path) => println!("\nDone: {}", path.display()),
-                            None => println!("\nDone."),
+                match event {
+                    Ok(event) => {
+                        if event.job.id != job.id {
+                            continue;
                         }
-                        return Ok(());
+                        if let LoopAction::Done(result) =
+                            handle_job_update(event.job, &mut printed_merging)
+                        {
+                            return result;
+                        }
                     }
-                    JobStatus::Failed => {
-                        bail!(
-                            "download failed: {}",
-                            event.job.error.unwrap_or_else(|| "unknown error".to_string())
-                        );
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Re-check job state from the engine so a dropped
+                        // terminal event can never hang the CLI.
+                        let current = engine
+                            .list_jobs()
+                            .await
+                            .into_iter()
+                            .find(|candidate| candidate.id == job.id);
+                        match current {
+                            Some(current_job) => {
+                                if let LoopAction::Done(result) =
+                                    handle_job_update(current_job, &mut printed_merging)
+                                {
+                                    return result;
+                                }
+                            }
+                            None => {
+                                println!();
+                                bail!("download job {} is no longer tracked by the engine", job.id);
+                            }
+                        }
                     }
-                    _ => {}
+                    Err(error) => {
+                        println!();
+                        bail!("event channel closed: {error}");
+                    }
                 }
             }
         }
@@ -356,16 +575,25 @@ async fn download(url: String, preset: QualityPreset) -> Result<()> {
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match parse_args(&args) {
-        CliAction::Doctor => doctor().await,
-        CliAction::Setup => setup().await,
-        CliAction::Feed(category) => feed(category).await,
-        CliAction::Search(query) => search(&query).await,
-        CliAction::Probe(url) => probe(&url).await,
-        CliAction::Download { url, preset } => download(url, preset).await,
-        CliAction::Help => {
+        Ok(CliAction::Doctor) => doctor().await,
+        Ok(CliAction::Setup) => setup().await,
+        Ok(CliAction::Feed(category)) => feed(category).await,
+        Ok(CliAction::Search(query)) => search(&query).await,
+        Ok(CliAction::Probe(url)) => probe(&url).await,
+        Ok(CliAction::Download {
+            url,
+            preset,
+            output_dir,
+        }) => download(url, preset, output_dir).await,
+        Ok(CliAction::Version) => {
+            println!("mh-cli {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Ok(CliAction::Help) => {
             print_help();
             Ok(())
         }
+        Err(error) => Err(error),
     };
     if let Err(error) = result {
         eprintln!("Error: {error:#}");
@@ -383,77 +611,244 @@ mod tests {
 
     #[test]
     fn parses_explicit_subcommands() {
-        assert_eq!(parse_args(&args(&["doctor"])), CliAction::Doctor);
-        assert_eq!(parse_args(&args(&["setup"])), CliAction::Setup);
+        assert_eq!(parse_args(&args(&["doctor"])).unwrap(), CliAction::Doctor);
+        assert_eq!(parse_args(&args(&["setup"])).unwrap(), CliAction::Setup);
         assert_eq!(
-            parse_args(&args(&["feed"])),
+            parse_args(&args(&["--version"])).unwrap(),
+            CliAction::Version
+        );
+        assert_eq!(parse_args(&args(&["-v"])).unwrap(), CliAction::Version);
+        assert_eq!(
+            parse_args(&args(&["feed"])).unwrap(),
             CliAction::Feed(FeedCategory::Trending)
         );
         assert_eq!(
-            parse_args(&args(&["feed", "tech"])),
+            parse_args(&args(&["feed", "tech"])).unwrap(),
             CliAction::Feed(FeedCategory::Tech)
         );
         assert_eq!(
-            parse_args(&args(&["feed", "MUSIC"])),
+            parse_args(&args(&["feed", "MUSIC"])).unwrap(),
             CliAction::Feed(FeedCategory::Music)
         );
         assert_eq!(
-            parse_args(&args(&["search", "rust", "gpui"])),
+            parse_args(&args(&["search", "rust", "gpui"])).unwrap(),
             CliAction::Search("rust gpui".to_string())
         );
         assert_eq!(
-            parse_args(&args(&["probe", "https://youtu.be/dQw4w9WgXcQ"])),
+            parse_args(&args(&["probe", "https://youtu.be/dQw4w9WgXcQ"])).unwrap(),
             CliAction::Probe("https://youtu.be/dQw4w9WgXcQ".to_string())
         );
         assert_eq!(
-            parse_args(&args(&["download", "https://youtu.be/dQw4w9WgXcQ", "mp3"])),
+            parse_args(&args(&["download", "https://youtu.be/dQw4w9WgXcQ", "mp3"])).unwrap(),
             CliAction::Download {
                 url: "https://youtu.be/dQw4w9WgXcQ".to_string(),
                 preset: QualityPreset::AudioMp3,
+                output_dir: None,
             }
         );
         assert_eq!(
-            parse_args(&args(&["download", "https://youtu.be/dQw4w9WgXcQ"])),
+            parse_args(&args(&["download", "https://youtu.be/dQw4w9WgXcQ"])).unwrap(),
             CliAction::Download {
                 url: "https://youtu.be/dQw4w9WgXcQ".to_string(),
                 preset: QualityPreset::Video1080p,
+                output_dir: None,
             }
         );
+    }
+
+    #[test]
+    fn parses_output_dir_flag_for_download_and_smart_route() {
+        assert_eq!(
+            parse_args(&args(&[
+                "download",
+                "https://youtu.be/dQw4w9WgXcQ",
+                "720p",
+                "-o",
+                "/tmp/media"
+            ]))
+            .unwrap(),
+            CliAction::Download {
+                url: "https://youtu.be/dQw4w9WgXcQ".to_string(),
+                preset: QualityPreset::Video720p,
+                output_dir: Some(PathBuf::from("/tmp/media")),
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "download",
+                "--output=/tmp/out",
+                "https://youtu.be/dQw4w9WgXcQ",
+                "m4a"
+            ]))
+            .unwrap(),
+            CliAction::Download {
+                url: "https://youtu.be/dQw4w9WgXcQ".to_string(),
+                preset: QualityPreset::AudioM4a,
+                output_dir: Some(PathBuf::from("/tmp/out")),
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "https://youtu.be/dQw4w9WgXcQ",
+                "mp3",
+                "--output",
+                "/tmp/smart"
+            ]))
+            .unwrap(),
+            CliAction::Download {
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                preset: QualityPreset::AudioMp3,
+                output_dir: Some(PathBuf::from("/tmp/smart")),
+            }
+        );
+        assert!(parse_args(&args(&["download", "https://youtu.be/dQw4w9WgXcQ", "-o"])).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_preset_and_feed_category() {
+        let err = parse_preset("flac").unwrap_err().to_string();
+        assert!(err.contains("flac"));
+        assert!(err.contains("1080p"));
+        assert!(err.contains("mp3"));
+
+        assert!(
+            parse_args(&args(&["download", "https://youtu.be/dQw4w9WgXcQ", "4k"])).is_err()
+        );
+        assert!(parse_args(&args(&["https://youtu.be/dQw4w9WgXcQ", "4k"])).is_err());
+        assert!(parse_args(&args(&["feed", "not-a-category"])).is_err());
     }
 
     #[test]
     fn smart_routes_unrecognized_first_arg() {
         assert_eq!(
-            parse_args(&args(&["https://youtu.be/dQw4w9WgXcQ"])),
+            parse_args(&args(&["https://youtu.be/dQw4w9WgXcQ"])).unwrap(),
             CliAction::Download {
                 url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
                 preset: QualityPreset::Video1080p,
+                output_dir: None,
             }
         );
         assert_eq!(
-            parse_args(&args(&["https://www.tiktok.com/@user/video/123"])),
+            parse_args(&args(&["https://youtu.be/dQw4w9WgXcQ", "mp3"])).unwrap(),
+            CliAction::Download {
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                preset: QualityPreset::AudioMp3,
+                output_dir: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["https://www.tiktok.com/@user/video/123"])).unwrap(),
             CliAction::Download {
                 url: "https://www.tiktok.com/@user/video/123".to_string(),
                 preset: QualityPreset::Video1080p,
+                output_dir: None,
             }
         );
         assert_eq!(
-            parse_args(&args(&["rust", "tutorial"])),
+            parse_args(&args(&["rust", "tutorial"])).unwrap(),
             CliAction::Search("rust tutorial".to_string())
         );
-        assert_eq!(parse_args(&args(&[])), CliAction::Help);
-        assert_eq!(parse_args(&args(&["--help"])), CliAction::Help);
-        assert_eq!(parse_args(&args(&["-h"])), CliAction::Help);
+        assert_eq!(parse_args(&args(&[])).unwrap(), CliAction::Help);
+        assert_eq!(parse_args(&args(&["--help"])).unwrap(), CliAction::Help);
+        assert_eq!(parse_args(&args(&["-h"])).unwrap(), CliAction::Help);
     }
 
     #[test]
-    fn parses_all_preset_aliases() {
-        assert_eq!(parse_preset("1080p"), QualityPreset::Video1080p);
-        assert_eq!(parse_preset("best"), QualityPreset::BestMp4);
-        assert_eq!(parse_preset("720p"), QualityPreset::Video720p);
-        assert_eq!(parse_preset("480p"), QualityPreset::Video480p);
-        assert_eq!(parse_preset("mp3"), QualityPreset::AudioMp3);
-        assert_eq!(parse_preset("m4a"), QualityPreset::AudioM4a);
-        assert_eq!(parse_preset("unknown"), QualityPreset::Video1080p);
+    fn parses_all_valid_preset_aliases() {
+        assert_eq!(parse_preset("1080p").unwrap(), QualityPreset::Video1080p);
+        assert_eq!(parse_preset("best").unwrap(), QualityPreset::BestMp4);
+        assert_eq!(parse_preset("720p").unwrap(), QualityPreset::Video720p);
+        assert_eq!(parse_preset("480p").unwrap(), QualityPreset::Video480p);
+        assert_eq!(parse_preset("mp3").unwrap(), QualityPreset::AudioMp3);
+        assert_eq!(parse_preset("m4a").unwrap(), QualityPreset::AudioM4a);
+        assert!(parse_preset("unknown").is_err());
+    }
+
+    #[test]
+    fn doctor_formats_all_tool_statuses_with_path_and_source() {
+        let ready = ToolInfo {
+            kind: ToolKind::YtDlp,
+            path: Some(PathBuf::from("/bin/yt-dlp")),
+            version: Some("2026.12.12".to_string()),
+            is_managed: true,
+            status: ToolStatus::Ready,
+        };
+        let row_ready = format_tool_row(ToolKind::YtDlp, Some(&ready));
+        assert!(row_ready.contains("OK"));
+        assert!(row_ready.contains("managed"));
+        assert!(row_ready.contains("/bin/yt-dlp"));
+
+        let broken = ToolInfo {
+            kind: ToolKind::Ffmpeg,
+            path: Some(PathBuf::from("/usr/bin/ffmpeg")),
+            version: None,
+            is_managed: false,
+            status: ToolStatus::Broken,
+        };
+        let row_broken = format_tool_row(ToolKind::Ffmpeg, Some(&broken));
+        assert!(row_broken.contains("BROKEN"));
+        assert!(row_broken.contains("system"));
+        assert!(row_broken.contains("/usr/bin/ffmpeg"));
+
+        let timed_out = ToolInfo {
+            kind: ToolKind::Deno,
+            path: Some(PathBuf::from("/home/user/.deno/bin/deno")),
+            version: None,
+            is_managed: false,
+            status: ToolStatus::TimedOut,
+        };
+        let row_timeout = format_tool_row(ToolKind::Deno, Some(&timed_out));
+        assert!(row_timeout.contains("TIMEOUT"));
+        assert!(row_timeout.contains("system"));
+        assert!(row_timeout.contains("/home/user/.deno/bin/deno"));
+
+        let missing = format_tool_row(ToolKind::Deno, None);
+        assert!(missing.contains("MISSING"));
+    }
+
+    #[test]
+    fn status_transitions_treat_paused_and_cancelled_as_terminal() {
+        let mut printed_merging = false;
+        assert!(matches!(
+            handle_status_transition(JobStatus::Queued, None, None, &mut printed_merging),
+            LoopAction::Continue
+        ));
+        assert!(matches!(
+            handle_status_transition(JobStatus::Merging, None, None, &mut printed_merging),
+            LoopAction::Continue
+        ));
+        assert!(printed_merging);
+        assert!(matches!(
+            handle_status_transition(JobStatus::Merging, None, None, &mut printed_merging),
+            LoopAction::Continue
+        ));
+        assert!(printed_merging);
+
+        assert!(matches!(
+            handle_status_transition(JobStatus::Paused, None, None, &mut printed_merging),
+            LoopAction::Done(Ok(()))
+        ));
+        assert!(matches!(
+            handle_status_transition(JobStatus::Cancelled, None, None, &mut printed_merging),
+            LoopAction::Done(Err(_))
+        ));
+        assert!(matches!(
+            handle_status_transition(
+                JobStatus::Failed,
+                None,
+                Some("boom"),
+                &mut printed_merging
+            ),
+            LoopAction::Done(Err(_))
+        ));
+        assert!(matches!(
+            handle_status_transition(
+                JobStatus::Completed,
+                Some(Path::new("/tmp/video.mp4")),
+                None,
+                &mut printed_merging
+            ),
+            LoopAction::Done(Ok(()))
+        ));
     }
 }
