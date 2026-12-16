@@ -1344,26 +1344,31 @@ fn search_item_url(item: &SearchItem) -> String {
     }
 }
 
+fn print_video_row(index: usize, video: &VideoCard) {
+    let duration = format_duration(video.duration_secs, video.is_live);
+    let badge = if duration.is_empty() {
+        String::new()
+    } else {
+        format!("[{duration}] ")
+    };
+    println!("{:>2}. {badge}{}", index + 1, video.title);
+    let meta: Vec<&str> = [video.channel_name.trim(), video.views_text.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !meta.is_empty() {
+        println!("    {}", meta.join(" · "));
+    }
+    println!("    {}", video.watch_url);
+}
+
 fn print_videos(videos: &[VideoCard]) {
     if videos.is_empty() {
         println!("No videos found.");
         return;
     }
     for (index, video) in videos.iter().enumerate() {
-        let duration = format_duration(video.duration_secs, video.is_live);
-        let badge = if duration.is_empty() {
-            String::new()
-        } else {
-            format!("[{duration}] ")
-        };
-        println!(
-            "{:>2}. {badge}{}\n    {} · {}\n    {}",
-            index + 1,
-            video.title,
-            video.channel_name,
-            video.views_text,
-            video.watch_url
-        );
+        print_video_row(index, video);
     }
 }
 
@@ -1374,22 +1379,7 @@ fn print_search_items(items: &[SearchItem]) {
     }
     for (index, item) in items.iter().enumerate() {
         match item {
-            SearchItem::Video(video) => {
-                let duration = format_duration(video.duration_secs, video.is_live);
-                let badge = if duration.is_empty() {
-                    String::new()
-                } else {
-                    format!("[{duration}] ")
-                };
-                println!(
-                    "{:>2}. {badge}{}\n    {} · {}\n    {}",
-                    index + 1,
-                    video.title,
-                    video.channel_name,
-                    video.views_text,
-                    video.watch_url
-                );
-            }
+            SearchItem::Video(video) => print_video_row(index, video),
             SearchItem::Channel {
                 channel_id,
                 name,

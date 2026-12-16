@@ -575,20 +575,28 @@ macro_rules! define_backend {
                 let channel = run_panic_safe(query.channel_videos(&channel_id)).await?;
                 let cursor = map::$mapmod::to_cursor(&channel.content);
                 let banner_url = map::$mapmod::best_thumbnail_url(&channel.banner);
+                let channel_id_out = channel.id;
+                let channel_name_out = channel.name;
+                let videos = map::$mapmod::dedup_videos(
+                    channel.content.items.into_iter().map(|item| {
+                        let mut card = map::$mapmod::map_video(item);
+                        if card.channel_name.is_empty() {
+                            card.channel_name = channel_name_out.clone();
+                        }
+                        if card.channel_id.is_empty() {
+                            card.channel_id = channel_id_out.clone();
+                        }
+                        card
+                    }),
+                );
                 let info = ChannelInfo {
-                    channel_id: channel.id,
-                    name: channel.name,
+                    channel_id: channel_id_out,
+                    name: channel_name_out,
                     avatar_url: map::$mapmod::best_thumbnail_url(&channel.avatar),
                     banner_url: (!banner_url.is_empty()).then_some(banner_url),
                     subscriber_count: channel.subscriber_count.map(format_compact_count),
                     description: channel.description,
-                    videos: map::$mapmod::dedup_videos(
-                        channel
-                            .content
-                            .items
-                            .into_iter()
-                            .map(map::$mapmod::map_video),
-                    ),
+                    videos,
                 };
                 Ok((info, cursor))
             }
