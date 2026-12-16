@@ -41,7 +41,9 @@ pub async fn probe_url(
             .arg(format!("deno:{}", deno.display()));
     }
     cmd.arg("--").arg(url);
-    cmd.stdin(Stdio::null())
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -63,7 +65,19 @@ pub async fn probe_url(
     });
     let stderr_task = tokio::spawn(async move {
         let mut buf = Vec::new();
-        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr_pipe, &mut buf).await;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut stderr_pipe, &mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    buf.extend_from_slice(&chunk[..read]);
+                    if buf.len() > 64 * 1024 {
+                        let excess = buf.len() - 64 * 1024;
+                        buf.drain(..excess);
+                    }
+                }
+            }
+        }
         buf
     });
 

@@ -283,7 +283,7 @@ fn parse_stream_field(field: &str) -> Option<String> {
 /// estimate when the exact total is missing.
 pub fn parse_progress_line(line: &str) -> Option<ProgressTick> {
     let rest = line.trim().strip_prefix("MH_PROG|")?;
-    let fields: Vec<&str> = rest.split('|').collect();
+    let fields: Vec<&str> = rest.splitn(7, '|').collect();
     if fields.len() < 5 {
         return None;
     }
@@ -536,8 +536,9 @@ where
     FMerging: FnMut(f32) -> FutMerging + Send,
     FutMerging: std::future::Future<Output = ()> + Send,
 {
-    if url.trim().is_empty() {
-        return Err(DownloadError::InvalidUrl("URL is empty".to_string()));
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(DownloadError::InvalidUrl(url.to_string()));
     }
     let multi_stream = !preset.is_audio_only();
     tokio::fs::create_dir_all(output_dir).await?;
@@ -593,7 +594,9 @@ where
             .arg(format!("deno:{}", deno.display()));
     }
     cmd.arg("--").arg(url);
-    cmd.stdin(Stdio::null())
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -628,7 +631,8 @@ where
     });
 
     let stdout_pipe = child.stdout.take().expect("stdout piped");
-    let mut lines = BufReader::new(stdout_pipe).lines();
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut line_buf = Vec::new();
     let mut output_path: Option<PathBuf> = None;
     let mut merging_notified = false;
     let mut unified = UnifiedProgress::new(preset);
@@ -636,6 +640,7 @@ where
     let mut last_activity = tokio::time::Instant::now();
 
     loop {
+        line_buf.clear();
         tokio::select! {
             _ = cancel.cancelled() => {
                 kill_and_reap(&mut child, &mut tree).await;
@@ -659,11 +664,13 @@ where
                 let _ = stderr_task.await;
                 return Err(DownloadError::Stalled { timeout_secs });
             }
-            line = lines.next_line() => {
+            read = reader.read_until(b'\n', &mut line_buf) => {
                 last_activity = tokio::time::Instant::now();
-                match line {
-                    Ok(Some(line)) => {
-                        let line = line.trim();
+                match read {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let line_cow = String::from_utf8_lossy(&line_buf);
+                        let line = line_cow.trim();
                         if let Some(mut tick) = parse_progress_line(line) {
                             if !disk_checked_total
                                 && let Some(total) = tick.total_bytes
@@ -690,7 +697,6 @@ where
                             on_merging(merge_progress).await;
                         }
                     }
-                    Ok(None) => break,
                     Err(error) => {
                         kill_and_reap(&mut child, &mut tree).await;
                         let _ = stderr_task.await;
@@ -799,5 +805,89 @@ mod tests {
             check_disk_space(50 * 1024 * 1024, None, false),
             Err(DownloadError::InsufficientDiskSpace { .. })
         ));
+    }
+
+    #[test]
+    fn parse_progress_line_preserves_pipes_in_filename() {
+        let tick = parse_progress_line(
+            "MH_PROG|500|1000|1000|100|5|137+140|/tmp/dir|with|pipes/video.f137.mp4",
+        )
+        .expect("line with pipe in path parses");
+        assert_eq!(
+            tick.stream_key.as_deref(),
+            Some("/tmp/dir|with|pipes/video.f137.mp4")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_ytdlp_download_rejects_non_http_schemes() {
+        let err = run_ytdlp_download(
+            Path::new("/nonexistent/yt-dlp"),
+            None,
+            None,
+            "file:///etc/passwd",
+            &QualityPreset::Video720p,
+            &std::env::temp_dir(),
+            4,
+            CancellationToken::new(),
+            |_| {},
+            |_| async {},
+        )
+        .await
+        .expect_err("non-http scheme must fail");
+        assert!(matches!(err, DownloadError::InvalidUrl(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_ytdlp_download_tolerates_non_utf8_stdout_lines() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("mh-downloader-utf8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = dir.join("non-utf8-yt-dlp.sh");
+        std::fs::write(
+            &script,
+            concat!(
+                "#!/bin/sh\n",
+                r"printf 'MH_PROG|500|1000|1000|100|5|137|/tmp/\377\376bad.f137.mp4\n'",
+                "\n",
+                r"printf '[download] raw non-utf8: \200\201\377\n'",
+                "\n",
+                r"printf 'MH_FILE|/tmp/ok.mp4\n'",
+                "\n",
+            ),
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+
+        let mut ticks = 0usize;
+        let outcome = run_ytdlp_download(
+            &script,
+            None,
+            None,
+            "https://example.com/utf8",
+            &QualityPreset::Video720p,
+            &dir,
+            4,
+            CancellationToken::new(),
+            |_| {
+                ticks += 1;
+            },
+            |_| async {},
+        )
+        .await
+        .expect("non-utf8 stdout must not fail download");
+
+        assert_eq!(ticks, 1);
+        match outcome {
+            RunOutcome::Completed { output_path } => {
+                assert_eq!(output_path, Some(PathBuf::from("/tmp/ok.mp4")));
+            }
+            RunOutcome::Cancelled => panic!("unexpected cancellation"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
