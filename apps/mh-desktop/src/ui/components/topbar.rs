@@ -33,6 +33,8 @@ pub fn render_topbar(
 ) -> impl IntoElement {
     let strings = *Strings::global(cx);
     let is_loading = loading_progress > 0.0;
+    let has_query = !omnibar.read(cx).value().trim().is_empty();
+    let omnibar_for_clear = omnibar.clone();
 
     div()
         .relative()
@@ -132,6 +134,26 @@ pub fn render_topbar(
                         .w(px(580.))
                         .max_w(px(620.))
                         .child(div().flex_1().child(omnibar))
+                        .children(has_query.then(|| {
+                            div()
+                                .id("omnibar-clear")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(36.))
+                                .h(px(40.))
+                                .bg(theme.input)
+                                .border_t_1()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .cursor_pointer()
+                                .hover(|el| el.bg(theme.card_hover))
+                                .on_click(cx.listener(move |_shell, _event, _window, cx| {
+                                    omnibar_for_clear.update(cx, |input, cx| input.clear(cx));
+                                }))
+                                .child(icon(Icon::Close, 16., theme.text_primary))
+                                .into_any_element()
+                        }))
                         .child(
                             div()
                                 .id("omnibar-go")
