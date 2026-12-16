@@ -23,10 +23,33 @@ pub struct StoredSettings {
     /// FFmpeg/Deno always need explicit approval.
     #[serde(default)]
     pub auto_update_ytdlp: bool,
+    /// Top bar theme key.
+    #[serde(default = "default_topbar_theme")]
+    pub topbar_theme: String,
+    /// Logo style key (`"default"`, `"macos"`, `"classic_mac"`, `"win11"`, `"winxp"`, `"minimal"`).
+    #[serde(default = "default_topbar_theme")]
+    pub logo_style: String,
+    /// Sidebar style key (`"default"`, `"macos"`, `"classic_mac"`, `"win11"`, `"winxp"`).
+    #[serde(default = "default_topbar_theme")]
+    pub sidebar_style: String,
+    /// Window caption buttons style key (`"win11"`, `"macos"`, `"classic_mac"`, `"winxp"`, `"win98"`, `"ubuntu"`).
+    #[serde(default = "default_window_buttons")]
+    pub window_buttons_style: String,
+    /// Base canvas and accent theme key (`"default"`, `"macos"`, `"classic_mac"`, `"win11"`, `"winxp"`, `"win98"`, `"ubuntu"`, `"oled"`, `"nord"`, `"catppuccin"`).
+    #[serde(default = "default_topbar_theme")]
+    pub canvas_theme: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_topbar_theme() -> String {
+    "default".to_string()
+}
+
+fn default_window_buttons() -> String {
+    "win11".to_string()
 }
 
 impl Default for StoredSettings {
@@ -44,6 +67,11 @@ impl Default for StoredSettings {
             language_code: "en".to_string(),
             check_tool_updates: true,
             auto_update_ytdlp: false,
+            topbar_theme: default_topbar_theme(),
+            logo_style: default_topbar_theme(),
+            sidebar_style: default_topbar_theme(),
+            window_buttons_style: default_window_buttons(),
+            canvas_theme: default_topbar_theme(),
         }
     }
 }
@@ -103,6 +131,11 @@ mod tests {
         assert!(settings.dark_mode);
         assert_eq!(settings.country_code, "US");
         assert_eq!(settings.language_code, "en");
+        assert_eq!(settings.topbar_theme, "default");
+        assert_eq!(settings.logo_style, "default");
+        assert_eq!(settings.sidebar_style, "default");
+        assert_eq!(settings.window_buttons_style, "win11");
+        assert_eq!(settings.canvas_theme, "default");
     }
 
     #[test]

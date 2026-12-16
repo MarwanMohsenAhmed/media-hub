@@ -478,6 +478,11 @@ mod tests {
             language_code: "ar".to_string(),
             check_tool_updates: false,
             auto_update_ytdlp: true,
+            topbar_theme: "midnight".to_string(),
+            logo_style: "macos".to_string(),
+            sidebar_style: "macos".to_string(),
+            window_buttons_style: "macos".to_string(),
+            canvas_theme: "macos".to_string(),
         };
         engine.save_settings(&custom).await.unwrap();
         assert_eq!(engine.load_settings().await.unwrap(), custom);

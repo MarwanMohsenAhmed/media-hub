@@ -17,7 +17,10 @@ use crate::bridge::TokioBridge;
 use crate::engines::Engines;
 use crate::state::{LoadState, Route, Toast, ToastKind, ToolActionFeedback, UiState};
 use crate::strings::{Language, Strings};
-use crate::theme::{FONT_UI, RADIUS_SM, SP_LG, SP_MD, SP_SM, TEXT_BASE, Theme, ThemeMode};
+use crate::theme::{
+    CanvasTheme, FONT_UI, LogoStyle, RADIUS_SM, SP_LG, SP_MD, SP_SM, ShellThemePreset,
+    SidebarStyle, TEXT_BASE, Theme, ThemeMode, TopbarTheme, WindowButtonsStyle,
+};
 use crate::thumb_cache::ThumbCacheEntity;
 use crate::ui::components::sidebar::render_sidebar;
 use crate::ui::components::topbar::render_topbar;
@@ -720,6 +723,83 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn set_canvas_theme(&mut self, canvas: CanvasTheme, cx: &mut Context<Self>) {
+        self.state.settings.canvas_theme = canvas.key().to_string();
+        Theme::set_canvas_theme(canvas, cx);
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_topbar_theme(&mut self, topbar: TopbarTheme, cx: &mut Context<Self>) {
+        self.state.settings.topbar_theme = topbar.key().to_string();
+        Theme::set_topbar_theme(topbar, cx);
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_logo_style(&mut self, logo: LogoStyle, cx: &mut Context<Self>) {
+        self.state.settings.logo_style = logo.key().to_string();
+        Theme::set_logo_style(logo, cx);
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_sidebar_style(&mut self, sidebar: SidebarStyle, cx: &mut Context<Self>) {
+        self.state.settings.sidebar_style = sidebar.key().to_string();
+        Theme::set_sidebar_style(sidebar, cx);
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_window_buttons(&mut self, buttons: WindowButtonsStyle, cx: &mut Context<Self>) {
+        self.state.settings.window_buttons_style = buttons.key().to_string();
+        Theme::set_window_buttons(buttons, cx);
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub fn apply_shell_preset(&mut self, preset: ShellThemePreset, cx: &mut Context<Self>) {
+        let (canvas, topbar, logo, sidebar, buttons) = preset.parts();
+        self.state.settings.canvas_theme = canvas.key().to_string();
+        self.state.settings.topbar_theme = topbar.key().to_string();
+        self.state.settings.logo_style = logo.key().to_string();
+        self.state.settings.sidebar_style = sidebar.key().to_string();
+        self.state.settings.window_buttons_style = buttons.key().to_string();
+        Theme::apply_shell_preset(preset, cx);
+        self.persist_settings(cx);
+        cx.notify();
+    }
+
+    pub fn cycle_shell_preset(&mut self, cx: &mut Context<Self>) {
+        let current = ShellThemePreset::detect(
+            CanvasTheme::from_key(&self.state.settings.canvas_theme),
+            TopbarTheme::from_key(&self.state.settings.topbar_theme),
+            LogoStyle::from_key(&self.state.settings.logo_style),
+            SidebarStyle::from_key(&self.state.settings.sidebar_style),
+            WindowButtonsStyle::from_key(&self.state.settings.window_buttons_style),
+        );
+        let next = current
+            .map(ShellThemePreset::next)
+            .unwrap_or(ShellThemePreset::MacOS);
+        self.apply_shell_preset(next, cx);
+        let strings = *Strings::global(cx);
+        let name = strings.preset_name(next);
+        self.state.toast = Some(Toast {
+            kind: ToastKind::Info,
+            message: strings.theme_switched(name),
+        });
+        cx.notify();
+    }
+
+    pub fn reset_theme_defaults(&mut self, cx: &mut Context<Self>) {
+        self.apply_shell_preset(ShellThemePreset::Default, cx);
+    }
+
+    pub fn toggle_appearance_customize(&mut self, cx: &mut Context<Self>) {
+        self.state.appearance_customize_expanded = !self.state.appearance_customize_expanded;
+        cx.notify();
+    }
+
     pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.state.settings.language_code = language.code().to_string();
         let strings = Strings::for_language(language);
@@ -1143,6 +1223,7 @@ impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *Theme::global(cx);
         let is_maximized = window.is_maximized();
+        let is_window_active = window.is_window_active();
         let mut root = div()
             .id("app-shell")
             .font_family(FONT_UI)
@@ -1165,6 +1246,7 @@ impl Render for AppShell {
             .child(render_topbar(
                 self.omnibar.clone(),
                 is_maximized,
+                is_window_active,
                 self.state.loading_bar_progress,
                 theme,
                 cx,

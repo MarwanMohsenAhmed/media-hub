@@ -25,5 +25,8 @@ mh-tools.workspace = true
 mh-youtube.workspace = true
 tokio.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true

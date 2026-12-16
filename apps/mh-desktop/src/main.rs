@@ -21,7 +21,9 @@ use gpui::{
 };
 use state::UiState;
 use strings::{Language, Strings};
-use theme::{Theme, ThemeMode};
+use theme::{
+    CanvasTheme, LogoStyle, SidebarStyle, Theme, ThemeMode, TopbarTheme, WindowButtonsStyle,
+};
 use ui::shell::{AppShell, FocusOmniBar, OpenDownloads, ToggleSidebar};
 
 fn main() {
@@ -39,11 +41,24 @@ fn main() {
         TokioBridge::spawn_detached(cx, async move {
             let _ = thumbnails.prune_to_max_bytes(150 * 1024 * 1024).await;
         });
-        let theme = if bundle.settings.dark_mode {
-            Theme::dark()
+        let mode = if bundle.settings.dark_mode {
+            ThemeMode::Dark
         } else {
-            Theme::from_mode(ThemeMode::Light)
+            ThemeMode::Light
         };
+        let canvas_theme = CanvasTheme::from_key(&bundle.settings.canvas_theme);
+        let topbar_theme = TopbarTheme::from_key(&bundle.settings.topbar_theme);
+        let logo_style = LogoStyle::from_key(&bundle.settings.logo_style);
+        let sidebar_style = SidebarStyle::from_key(&bundle.settings.sidebar_style);
+        let window_buttons = WindowButtonsStyle::from_key(&bundle.settings.window_buttons_style);
+        let theme = Theme::from_parts(
+            mode,
+            canvas_theme,
+            topbar_theme,
+            logo_style,
+            sidebar_style,
+            window_buttons,
+        );
         let strings = Strings::for_language(Language::from_code(&bundle.settings.language_code));
         let app_title = strings.app_name;
         let state = UiState::from_startup(bundle);

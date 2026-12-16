@@ -26,6 +26,8 @@ pub fn render_sidebar(
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let strings = *Strings::global(cx);
+    let is_rtl = strings.is_arabic;
+    let sb = theme.sidebar_palette();
     // Geometry uses underdamped spring (allows subtle overshoot, safely clamped);
     // opacity uses critically damped spring (bounce = 0, never clips).
     let width = (72.0 + (240.0 - 72.0) * geom_anim).clamp(68.0, 248.0);
@@ -72,21 +74,21 @@ pub fn render_sidebar(
         .px(px(pad_x))
         .py(px(SP_SM))
         .overflow_hidden()
-        .bg(theme.surface)
+        .bg(sb.background)
         .border_r_1()
-        .border_color(theme.border);
+        .border_color(sb.border);
 
     for item in items {
         let active = &item.route == current;
         let route = item.route.clone();
         let icon_color = if active {
-            theme.primary
+            sb.icon_active
         } else {
-            theme.text_primary
+            sb.icon_inactive
         };
 
         if !expanded_layout {
-            // YouTube mini-guide: stacked icon + 11px label with iOS press depression
+            // Mini-guide: stacked icon + 11px label with iOS press depression
             let mut tile = div()
                 .id(item.id)
                 .relative()
@@ -96,26 +98,31 @@ pub fn render_sidebar(
                 .justify_center()
                 .gap(px(SP_XS))
                 .py(px(SP_MD))
-                .rounded(px(RADIUS_MD))
+                .rounded(px(sb.row_radius))
                 .border_1()
-                .border_color(if active { theme.border } else { theme.surface })
+                .border_color(if active {
+                    sb.active_border
+                } else {
+                    sb.swatch.alpha(0.)
+                })
                 .cursor_pointer()
-                .when(active, |el| el.bg(theme.card))
-                .hover(move |el| el.bg(theme.card_hover).border_color(theme.border))
+                .when(active, |el| el.bg(sb.active_bg))
+                .hover(move |el| el.bg(sb.hover_bg).border_color(sb.border))
                 .active(|el| el.opacity(0.74))
                 .on_click(cx.listener(move |shell, _event, _window, cx| {
                     shell.navigate(route.clone(), cx);
                 }))
-                .when(active, |el| {
+                .when(active && sb.show_indicator, |el| {
                     el.child(
                         div()
                             .absolute()
-                            .left(px(2.))
+                            .when(!is_rtl, |d| d.left(px(2.)))
+                            .when(is_rtl, |d| d.right(px(2.)))
                             .top(px(14.))
                             .w(px(3.))
                             .h(px(22.))
                             .rounded(px(999.))
-                            .bg(theme.primary),
+                            .bg(sb.indicator),
                     )
                 })
                 .child(icon(item.icon, 20., icon_color))
@@ -125,9 +132,9 @@ pub fn render_sidebar(
                         .whitespace_nowrap()
                         .text_size(px(TEXT_2XS))
                         .text_color(if active {
-                            theme.text_primary
+                            sb.text_active
                         } else {
-                            theme.text_secondary
+                            sb.text_inactive
                         })
                         .child(item.label),
                 );
@@ -136,11 +143,12 @@ pub fn render_sidebar(
                     div()
                         .absolute()
                         .top(px(6.))
-                        .right(px(10.))
+                        .when(!is_rtl, |d| d.right(px(10.)))
+                        .when(is_rtl, |d| d.left(px(10.)))
                         .px(px(5.))
                         .py(px(1.))
                         .rounded(px(999.))
-                        .bg(theme.primary)
+                        .bg(sb.indicator)
                         .text_color(theme.on_primary)
                         .text_size(px(TEXT_2XS))
                         .font_weight(FontWeight::BOLD)
@@ -149,7 +157,7 @@ pub fn render_sidebar(
             }
             sidebar = sidebar.child(tile);
         } else {
-            // YouTube expanded guide row: 40px height, 10px radius, active coral indicator, iOS tactile press
+            // Expanded guide row
             let mut row = div()
                 .id(item.id)
                 .relative()
@@ -158,33 +166,38 @@ pub fn render_sidebar(
                 .gap(px(16.))
                 .h(px(40.))
                 .px(px(SP_MD))
-                .rounded(px(RADIUS_MD))
+                .rounded(px(sb.row_radius))
                 .border_1()
-                .border_color(if active { theme.border } else { theme.surface })
+                .border_color(if active {
+                    sb.active_border
+                } else {
+                    sb.swatch.alpha(0.)
+                })
                 .overflow_hidden()
                 .cursor_pointer()
                 .text_size(px(TEXT_BASE))
                 .when(active, |el| {
-                    el.bg(theme.card)
-                        .text_color(theme.text_primary)
+                    el.bg(sb.active_bg)
+                        .text_color(sb.text_active)
                         .font_weight(FontWeight::SEMIBOLD)
                 })
-                .when(!active, |el| el.text_color(theme.text_primary))
-                .hover(move |el| el.bg(theme.card_hover).border_color(theme.border))
+                .when(!active, |el| el.text_color(sb.text_inactive))
+                .hover(move |el| el.bg(sb.hover_bg).border_color(sb.border))
                 .active(|el| el.opacity(0.74))
                 .on_click(cx.listener(move |shell, _event, _window, cx| {
                     shell.navigate(route.clone(), cx);
                 }))
-                .when(active, |el| {
+                .when(active && sb.show_indicator, |el| {
                     el.child(
                         div()
                             .absolute()
-                            .left(px(2.))
+                            .when(!is_rtl, |d| d.left(px(2.)))
+                            .when(is_rtl, |d| d.right(px(2.)))
                             .top(px(9.))
                             .w(px(3.))
                             .h(px(20.))
                             .rounded(px(999.))
-                            .bg(theme.primary),
+                            .bg(sb.indicator),
                     )
                 })
                 .child(div().flex_none().child(icon(item.icon, 20., icon_color)))
@@ -205,7 +218,7 @@ pub fn render_sidebar(
                         .px(px(SP_SM))
                         .py(px(2.))
                         .rounded(px(999.))
-                        .bg(theme.primary)
+                        .bg(sb.indicator)
                         .text_color(theme.on_primary)
                         .text_size(px(TEXT_XS))
                         .font_weight(FontWeight::BOLD)
@@ -224,7 +237,7 @@ pub fn render_sidebar(
                     .h(px(1.))
                     .w_full()
                     .opacity(help_opacity)
-                    .bg(theme.border),
+                    .bg(sb.border),
             )
             .child(div().flex_1())
             .child(

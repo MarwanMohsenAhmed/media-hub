@@ -26,6 +26,10 @@ pub enum Icon {
     WindowMaximize,
     WindowRestore,
     WindowClose,
+    Palette,
+    Plus,
+    ChevronDown,
+    ChevronRight,
 }
 
 type Pt = (f32, f32);
@@ -147,6 +151,10 @@ fn lines(icon: Icon) -> Vec<Vec<Pt>> {
             ],
         ],
         Icon::WindowClose => vec![vec![(5., 5.), (15., 15.)], vec![(15., 5.), (5., 15.)]],
+        Icon::Palette => vec![vec![(12.5, 13.2), (14.2, 14.5)]],
+        Icon::Plus => vec![vec![(5.5, 10.), (14.5, 10.)], vec![(10., 5.5), (10., 14.5)]],
+        Icon::ChevronDown => vec![vec![(5.5, 8.), (10., 12.5), (14.5, 8.)]],
+        Icon::ChevronRight => vec![vec![(8., 5.5), (12.5, 10.), (8., 14.5)]],
     }
 }
 
@@ -155,6 +163,13 @@ fn circles(icon: Icon) -> Vec<(f32, f32, f32)> {
         Icon::Settings => vec![(10., 10., 3.2)],
         Icon::Search => vec![(9., 9., 5.5)],
         Icon::Globe => vec![(10., 10., 6.5)],
+        Icon::Palette => vec![
+            (10., 10., 6.8),
+            (7.3, 8.2, 1.0),
+            (10.5, 6.8, 1.0),
+            (13.2, 9.5, 1.0),
+            (7.8, 12.2, 1.0),
+        ],
         _ => Vec::new(),
     }
 }

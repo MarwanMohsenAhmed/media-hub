@@ -3503,6 +3503,7 @@ dependencies = [
  "mh-tools",
  "mh-youtube",
  "open",
+ "raw-window-handle",
  "tokio",
  "winresource",
 ]

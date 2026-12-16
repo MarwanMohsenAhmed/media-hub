@@ -7,6 +7,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::theme::{
+    CanvasTheme, LogoStyle, ShellThemePreset, SidebarStyle, TopbarTheme, WindowButtonsStyle,
+};
 use crate::ui::components::ios_button::Spring1D;
 use mh_downloader::types::{DownloadJob, JobStatus, ProbedMedia, QualityPreset};
 use mh_storage::types::{StoredDownload, StoredHistoryItem, StoredSettings, StoredSubscription};
@@ -134,6 +137,7 @@ pub struct UiState {
     pub loading_bar_progress: f32,
     pub skeleton_pulse: bool,
     pub thumb_cache_bytes: u64,
+    pub appearance_customize_expanded: bool,
 }
 
 impl UiState {
@@ -153,6 +157,14 @@ impl UiState {
         } else {
             0.0
         };
+        let is_custom_theme = ShellThemePreset::detect(
+            CanvasTheme::from_key(&bundle.settings.canvas_theme),
+            TopbarTheme::from_key(&bundle.settings.topbar_theme),
+            LogoStyle::from_key(&bundle.settings.logo_style),
+            SidebarStyle::from_key(&bundle.settings.sidebar_style),
+            WindowButtonsStyle::from_key(&bundle.settings.window_buttons_style),
+        )
+        .is_none();
         Self {
             route: Route::Home,
             sidebar_collapsed: false,
@@ -195,6 +207,7 @@ impl UiState {
             loading_bar_progress: 0.0,
             skeleton_pulse: false,
             thumb_cache_bytes: 0,
+            appearance_customize_expanded: is_custom_theme,
         }
     }
 

@@ -648,8 +648,29 @@ impl TextInput {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *Theme::global(cx);
+        let (input_bg, idle_border, active_accent, primary_text, muted_text, split_radius) =
+            if self.split_left {
+                let tb = theme.topbar_palette();
+                (
+                    tb.input_bg,
+                    tb.input_border,
+                    tb.accent,
+                    tb.text_primary,
+                    tb.text_muted,
+                    tb.search_radius,
+                )
+            } else {
+                (
+                    theme.input,
+                    theme.border,
+                    theme.accent,
+                    theme.text_primary,
+                    theme.text_muted,
+                    RADIUS_SM,
+                )
+            };
         let focused = self.focus_handle.is_focused(window);
-        let border_color = if focused { theme.accent } else { theme.border };
+        let border_color = if focused { active_accent } else { idle_border };
         let is_empty = self.value.is_empty();
 
         let font_size = px(TEXT_SM + 1.0);
@@ -657,9 +678,9 @@ impl Render for TextInput {
         let text_style = window.text_style();
 
         let (raw_text, text_color) = if is_empty {
-            (self.placeholder.as_ref(), theme.text_muted)
+            (self.placeholder.as_ref(), muted_text)
         } else {
-            (self.value.as_str(), theme.text_primary)
+            (self.value.as_str(), primary_text)
         };
 
         let is_rtl = Self::is_rtl_text(raw_text);
@@ -713,7 +734,7 @@ impl Render for TextInput {
 
         let last_text_x = Rc::clone(&self.last_text_x);
         let scroll_x_cell = Rc::clone(&self.scroll_x);
-        let accent = theme.accent;
+        let accent = active_accent;
 
         div()
             .id("text-input")
@@ -779,10 +800,10 @@ impl Render for TextInput {
             .h(px(if self.split_left { 40.0 } else { 34.0 }))
             .px(px(SP_MD))
             .py(px(SP_SM - 2.0))
-            .bg(theme.input)
+            .bg(input_bg)
             .border_1()
             .border_color(border_color)
-            .when(self.split_left, |el| el.rounded_l(px(999.0)))
+            .when(self.split_left, |el| el.rounded_l(px(split_radius)))
             .when(!self.split_left, |el| el.rounded(px(RADIUS_SM)))
             .cursor(CursorStyle::IBeam)
             .overflow_hidden()
