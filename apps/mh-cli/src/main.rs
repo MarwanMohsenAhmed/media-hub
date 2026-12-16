@@ -5,6 +5,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use mh_downloader::DownloadEngine;
@@ -17,13 +18,54 @@ use mh_tools::{
     InstallProgress, ToolInfo, ToolKind, ToolManager, ToolStatus, ToolchainSnapshot,
 };
 use mh_youtube::{
-    FeedCategory, SearchFilter, SearchItem, VideoCard, YouTubeConfig, YouTubeEngine,
-    format_duration,
+    BackendKind, ChannelInfo, FeedCategory, PageCursor, PlaylistInfo, SearchFilter, SearchItem,
+    VideoCard, VideoInfo, YouTubeConfig, YouTubeEngine, format_duration,
 };
 
 const VALID_PRESETS: &str = "1080p, best, 720p, 480p, mp3, m4a";
 const VALID_CATEGORIES: &str = "trending, music, gaming, tech, news, sports, education";
+const VALID_SEARCH_TYPES: &str = "all, videos, channels, playlists";
+const VALID_BACKENDS: &str = "rustypipe, oxipipe";
 const VALID_TOOLS: &str = "yt-dlp, ffmpeg, deno, all";
+
+const DEFAULT_YT_LIMIT: usize = 15;
+const DEFAULT_YT_PAGES: usize = 1;
+const MAX_YT_PAGES: usize = 10;
+const YT_CHECK_PROBE_VIDEO_ID: &str = "dQw4w9WgXcQ";
+
+/// Shared flags for YouTube browsing commands (`feed`, `search`,
+/// `info`, `channel`, `playlist`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct YouTubeOpts {
+    /// Max items to output; `0` means no truncation.
+    limit: usize,
+    /// Number of pages to fetch (`1..=10`).
+    pages: usize,
+    /// Explicit `--country` override; falls back to `MH_COUNTRY` then `"US"`.
+    country: Option<String>,
+    /// Explicit `--lang` override; falls back to `MH_LANG` then `"en"`.
+    lang: Option<String>,
+    /// Primary InnerTube backend.
+    backend: BackendKind,
+    /// Print one URL per line.
+    urls: bool,
+    /// Print JSON output.
+    json: bool,
+}
+
+impl Default for YouTubeOpts {
+    fn default() -> Self {
+        Self {
+            limit: DEFAULT_YT_LIMIT,
+            pages: DEFAULT_YT_PAGES,
+            country: None,
+            lang: None,
+            backend: BackendKind::RustyPipe,
+            urls: false,
+            json: false,
+        }
+    }
+}
 
 /// One or all managed tools targeted by a `tools` subcommand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,8 +120,33 @@ enum CliAction {
         yes: bool,
     },
     Tools(ToolsAction),
-    Feed(FeedCategory),
-    Search(String),
+    Feed {
+        category: FeedCategory,
+        opts: YouTubeOpts,
+    },
+    Search {
+        query: String,
+        filter: SearchFilter,
+        opts: YouTubeOpts,
+    },
+    Info {
+        target: String,
+        desc: bool,
+        related: bool,
+        opts: YouTubeOpts,
+    },
+    Channel {
+        target: String,
+        opts: YouTubeOpts,
+    },
+    Playlist {
+        target: String,
+        opts: YouTubeOpts,
+    },
+    YtCheck {
+        country: Option<String>,
+        lang: Option<String>,
+    },
     Probe(String),
     Download {
         url: String,
@@ -115,6 +182,24 @@ fn parse_feed_category(name: &str) -> Option<FeedCategory> {
     }
 }
 
+fn parse_search_filter(name: &str) -> Result<SearchFilter> {
+    match name.to_ascii_lowercase().as_str() {
+        "all" => Ok(SearchFilter::All),
+        "videos" | "video" => Ok(SearchFilter::Videos),
+        "channels" | "channel" => Ok(SearchFilter::Channels),
+        "playlists" | "playlist" => Ok(SearchFilter::Playlists),
+        other => bail!("unknown search type '{other}'. Valid types: {VALID_SEARCH_TYPES}"),
+    }
+}
+
+fn parse_backend_kind(name: &str) -> Result<BackendKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "rustypipe" => Ok(BackendKind::RustyPipe),
+        "oxipipe" => Ok(BackendKind::OxiPipe),
+        other => bail!("unknown backend '{other}'. Valid backends: {VALID_BACKENDS}"),
+    }
+}
+
 fn parse_tool_kind(name: &str) -> Option<ToolKind> {
     match name.to_ascii_lowercase().as_str() {
         "yt-dlp" | "ytdlp" => Some(ToolKind::YtDlp),
@@ -139,6 +224,260 @@ fn tool_slug(kind: ToolKind) -> &'static str {
         ToolKind::Ffmpeg => "ffmpeg",
         ToolKind::Deno => "deno",
     }
+}
+
+fn take_flag_value<'a>(args: &'a [String], index: &mut usize, flag: &str) -> Result<&'a str> {
+    let Some(val) = args.get(*index + 1) else {
+        bail!("missing value after {flag}");
+    };
+    if val.trim().is_empty() {
+        bail!("missing value after {flag}");
+    }
+    *index += 2;
+    Ok(val.as_str())
+}
+
+fn parse_limit_value(raw: &str) -> Result<usize> {
+    raw.trim()
+        .parse::<usize>()
+        .map_err(|_| anyhow::anyhow!("invalid --limit value '{raw}': expected a non-negative integer"))
+}
+
+fn parse_pages_value(raw: &str) -> Result<usize> {
+    let pages = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| anyhow::anyhow!("invalid --pages value '{raw}': expected 1..={MAX_YT_PAGES}"))?;
+    if pages == 0 || pages > MAX_YT_PAGES {
+        bail!("invalid --pages value '{raw}': expected 1..={MAX_YT_PAGES}");
+    }
+    Ok(pages)
+}
+
+fn parse_non_empty_flag_value(raw: &str, flag: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("missing value after {flag}");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Extract shared [`YouTubeOpts`] flags from `args`, returning remaining
+/// positional tokens and unknown flags untouched for command-specific parsing.
+/// Unknown `--` flags are rejected when `reject_unknown_flags` is true.
+fn extract_youtube_opts(
+    args: &[String],
+    reject_unknown_flags: bool,
+) -> Result<(Vec<String>, YouTubeOpts)> {
+    let mut positional = Vec::new();
+    let mut opts = YouTubeOpts::default();
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--limit" || arg == "-n" {
+            let val = take_flag_value(args, &mut index, arg)?;
+            opts.limit = parse_limit_value(val)?;
+        } else if let Some(val) = arg
+            .strip_prefix("--limit=")
+            .or_else(|| arg.strip_prefix("-n="))
+        {
+            opts.limit = parse_limit_value(val)?;
+            index += 1;
+        } else if arg == "--pages" {
+            let val = take_flag_value(args, &mut index, arg)?;
+            opts.pages = parse_pages_value(val)?;
+        } else if let Some(val) = arg.strip_prefix("--pages=") {
+            opts.pages = parse_pages_value(val)?;
+            index += 1;
+        } else if arg == "--country" {
+            let val = take_flag_value(args, &mut index, arg)?;
+            opts.country = Some(parse_non_empty_flag_value(val, arg)?);
+        } else if let Some(val) = arg.strip_prefix("--country=") {
+            opts.country = Some(parse_non_empty_flag_value(val, "--country=")?);
+            index += 1;
+        } else if arg == "--lang" {
+            let val = take_flag_value(args, &mut index, arg)?;
+            opts.lang = Some(parse_non_empty_flag_value(val, arg)?);
+        } else if let Some(val) = arg.strip_prefix("--lang=") {
+            opts.lang = Some(parse_non_empty_flag_value(val, "--lang=")?);
+            index += 1;
+        } else if arg == "--backend" {
+            let val = take_flag_value(args, &mut index, arg)?;
+            opts.backend = parse_backend_kind(val)?;
+        } else if let Some(val) = arg.strip_prefix("--backend=") {
+            opts.backend = parse_backend_kind(val)?;
+            index += 1;
+        } else if arg == "--urls" {
+            opts.urls = true;
+            index += 1;
+        } else if arg == "--json" {
+            opts.json = true;
+            index += 1;
+        } else if reject_unknown_flags && arg.starts_with('-') {
+            bail!(
+                "unknown flag '{arg}'. Valid YouTube flags: --limit/-n, --pages, --country, --lang, --backend, --urls, --json"
+            );
+        } else {
+            positional.push(arg.clone());
+            index += 1;
+        }
+    }
+
+    if opts.urls && opts.json {
+        bail!("cannot combine --urls and --json");
+    }
+
+    Ok((positional, opts))
+}
+
+fn parse_feed_args(args: &[String]) -> Result<CliAction> {
+    let (positional, opts) = extract_youtube_opts(args, true)?;
+    let category = match positional.as_slice() {
+        [] => FeedCategory::Trending,
+        [name] => parse_feed_category(name).ok_or_else(|| {
+            anyhow::anyhow!("unknown feed category '{name}'. Valid categories: {VALID_CATEGORIES}")
+        })?,
+        [_, extra, ..] => {
+            bail!("unexpected extra argument '{extra}' for feed. Usage: mh-cli feed [category] [options]")
+        }
+    };
+    Ok(CliAction::Feed { category, opts })
+}
+
+fn parse_search_args(args: &[String]) -> Result<CliAction> {
+    if args.is_empty() {
+        return Ok(CliAction::Help);
+    }
+    let (remaining, opts) = extract_youtube_opts(args, false)?;
+    let mut filter = SearchFilter::Videos;
+    let mut words = Vec::new();
+    let mut index = 0;
+
+    while index < remaining.len() {
+        let arg = &remaining[index];
+        if arg == "--type" {
+            let val = take_flag_value(&remaining, &mut index, arg)?;
+            filter = parse_search_filter(val)?;
+        } else if let Some(val) = arg.strip_prefix("--type=") {
+            filter = parse_search_filter(val)?;
+            index += 1;
+        } else if arg.starts_with('-') {
+            bail!(
+                "unknown flag '{arg}' for search. Valid flags: --type, --limit/-n, --pages, --country, --lang, --backend, --urls, --json"
+            );
+        } else {
+            words.push(arg.clone());
+            index += 1;
+        }
+    }
+
+    let query = words.join(" ");
+    if query.trim().is_empty() {
+        bail!("missing search query. Usage: mh-cli search <query...> [--type <{VALID_SEARCH_TYPES}>] [options]");
+    }
+    Ok(CliAction::Search {
+        query,
+        filter,
+        opts,
+    })
+}
+
+fn parse_info_args(args: &[String]) -> Result<CliAction> {
+    if args.is_empty() {
+        return Ok(CliAction::Help);
+    }
+    let (remaining, opts) = extract_youtube_opts(args, false)?;
+    let mut desc = false;
+    let mut related = false;
+    let mut positional = Vec::new();
+
+    for arg in remaining {
+        match arg.as_str() {
+            "--desc" => desc = true,
+            "--related" => related = true,
+            other if other.starts_with('-') => {
+                bail!(
+                    "unknown flag '{other}' for info. Valid flags: --desc, --related, --limit/-n, --country, --lang, --backend, --urls, --json"
+                );
+            }
+            _ => positional.push(arg),
+        }
+    }
+
+    let target = match positional.as_slice() {
+        [] => bail!("missing video ID or URL for info. Usage: mh-cli info <id-or-url> [--desc] [--related] [options]"),
+        [target] => target.clone(),
+        [_, extra, ..] => {
+            bail!("unexpected extra argument '{extra}' for info. Usage: mh-cli info <id-or-url> [--desc] [--related] [options]")
+        }
+    };
+
+    Ok(CliAction::Info {
+        target,
+        desc,
+        related,
+        opts,
+    })
+}
+
+fn parse_channel_args(args: &[String]) -> Result<CliAction> {
+    if args.is_empty() {
+        return Ok(CliAction::Help);
+    }
+    let (positional, opts) = extract_youtube_opts(args, true)?;
+    let target = match positional.as_slice() {
+        [] => bail!("missing channel handle, ID, or URL. Usage: mh-cli channel <@handle|id|url> [options]"),
+        [target] => target.clone(),
+        [_, extra, ..] => {
+            bail!("unexpected extra argument '{extra}' for channel. Usage: mh-cli channel <@handle|id|url> [options]")
+        }
+    };
+    Ok(CliAction::Channel { target, opts })
+}
+
+fn parse_playlist_args(args: &[String]) -> Result<CliAction> {
+    if args.is_empty() {
+        return Ok(CliAction::Help);
+    }
+    let (positional, opts) = extract_youtube_opts(args, true)?;
+    let target = match positional.as_slice() {
+        [] => bail!("missing playlist ID or URL. Usage: mh-cli playlist <id-or-url> [options]"),
+        [target] => target.clone(),
+        [_, extra, ..] => {
+            bail!("unexpected extra argument '{extra}' for playlist. Usage: mh-cli playlist <id-or-url> [options]")
+        }
+    };
+    Ok(CliAction::Playlist { target, opts })
+}
+
+fn parse_yt_check_args(args: &[String]) -> Result<CliAction> {
+    let mut country = None;
+    let mut lang = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--country" {
+            let val = take_flag_value(args, &mut index, arg)?;
+            country = Some(parse_non_empty_flag_value(val, arg)?);
+        } else if let Some(val) = arg.strip_prefix("--country=") {
+            country = Some(parse_non_empty_flag_value(val, "--country=")?);
+            index += 1;
+        } else if arg == "--lang" {
+            let val = take_flag_value(args, &mut index, arg)?;
+            lang = Some(parse_non_empty_flag_value(val, arg)?);
+        } else if let Some(val) = arg.strip_prefix("--lang=") {
+            lang = Some(parse_non_empty_flag_value(val, "--lang=")?);
+            index += 1;
+        } else if arg.starts_with('-') {
+            bail!("unknown flag '{arg}' for yt-check. Valid flags: --country, --lang");
+        } else {
+            bail!("unexpected argument '{arg}' for yt-check");
+        }
+    }
+
+    Ok(CliAction::YtCheck { country, lang })
 }
 
 /// Extract `-o`/`--output <dir>` options and remaining positional
@@ -294,7 +633,9 @@ fn parse_tools_args(args: &[String]) -> Result<CliAction> {
                 }
             }
             let Some(target) = target else {
-                bail!("missing tool target for tools remove. Usage: mh-cli tools remove <{VALID_TOOLS}> [-y]");
+                bail!(
+                    "missing tool target for tools remove. Usage: mh-cli tools remove <{VALID_TOOLS}> [-y]"
+                );
             };
             Ok(CliAction::Tools(ToolsAction::Remove { target, yes }))
         }
@@ -305,10 +646,109 @@ fn parse_tools_args(args: &[String]) -> Result<CliAction> {
     }
 }
 
+/// Strip scheme and `www.`/`m.` prefixes from a YouTube host, returning the
+/// path+query starting at `/` (e.g. `"/@veritasium"` or `"/playlist?list=PL..."`).
+fn youtube_url_path(input: &str) -> Option<&str> {
+    let raw = input.trim();
+    let without_scheme = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    for host in [
+        "www.youtube.com/",
+        "youtube.com/",
+        "m.youtube.com/",
+        "music.youtube.com/",
+    ] {
+        if let Some(rest) = without_scheme.strip_prefix(host) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+/// True if `input` is a bare `@handle` or a YouTube channel URL
+/// (`/@...`, `/channel/...`, `/c/...`, `/user/...`).
+fn is_youtube_channel_target(input: &str) -> bool {
+    let raw = input.trim();
+    if let Some(handle) = raw.strip_prefix('@') {
+        return !handle.is_empty() && !handle.contains(char::is_whitespace);
+    }
+    if let Some(path) = youtube_url_path(raw) {
+        return path.starts_with('@')
+            || path.starts_with("channel/")
+            || path.starts_with("c/")
+            || path.starts_with("user/");
+    }
+    false
+}
+
+/// True if `input` is a YouTube playlist URL (`/playlist?...list=...`).
+fn is_youtube_playlist_url(input: &str) -> bool {
+    let Some(path) = youtube_url_path(input) else {
+        return false;
+    };
+    path.starts_with("playlist?") && extract_query_param(path, "list").is_some()
+}
+
+fn extract_query_param<'a>(url_or_path: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = url_or_path.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+            && !v.is_empty()
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Extract a bare YouTube video ID from a URL or return the trimmed input.
+fn extract_video_id(input: &str) -> String {
+    let raw = input.trim();
+    if let Some(path) = youtube_url_path(raw) {
+        if let Some(v) = extract_query_param(path, "v") {
+            return v.to_string();
+        }
+        for prefix in ["shorts/", "live/", "embed/", "v/"] {
+            if let Some(rest) = path.strip_prefix(prefix) {
+                let id = rest.split(['?', '&', '/', '#']).next().unwrap_or("");
+                if !id.is_empty() {
+                    return id.to_string();
+                }
+            }
+        }
+    }
+    let without_scheme = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    if let Some(rest) = without_scheme.strip_prefix("youtu.be/") {
+        let id = rest.split(['?', '&', '/', '#']).next().unwrap_or("");
+        if !id.is_empty() {
+            return id.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+/// Extract a bare YouTube playlist ID from a URL (`list=...`) or return the trimmed input.
+fn extract_playlist_id(input: &str) -> String {
+    let raw = input.trim();
+    if let Some(list) = extract_query_param(raw, "list") {
+        return list.to_string();
+    }
+    raw.to_string()
+}
+
 /// Parse arguments (without the program name) into an action.
-/// Unknown first arguments are smart-routed through `mh-router`:
-/// media URLs download (with optional trailing preset and `-o`/`--output`),
-/// plain text searches.
+/// Unknown first arguments are smart-routed:
+/// - bare `@handle` or YouTube channel URL -> `channel`
+/// - YouTube playlist URL -> `playlist`
+/// - media URLs -> `download` (with optional trailing preset and `-o`/`--output`)
+/// - plain text -> `search`
 fn parse_args(args: &[String]) -> Result<CliAction> {
     let Some(first) = args.first() else {
         return Ok(CliAction::Help);
@@ -317,26 +757,18 @@ fn parse_args(args: &[String]) -> Result<CliAction> {
         "doctor" => Ok(CliAction::Doctor),
         "setup" => parse_setup_args(&args[1..]),
         "tools" => parse_tools_args(&args[1..]),
-        "feed" => match args.get(1) {
-            None => Ok(CliAction::Feed(FeedCategory::Trending)),
-            Some(name) => match parse_feed_category(name) {
-                Some(category) => Ok(CliAction::Feed(category)),
-                None => bail!(
-                    "unknown feed category '{name}'. Valid categories: {VALID_CATEGORIES}"
-                ),
-            },
-        },
-        "search" => {
-            let query = args[1..].join(" ");
-            if query.trim().is_empty() {
-                Ok(CliAction::Help)
-            } else {
-                Ok(CliAction::Search(query))
+        "feed" => parse_feed_args(&args[1..]),
+        "search" => parse_search_args(&args[1..]),
+        "info" => parse_info_args(&args[1..]),
+        "channel" => parse_channel_args(&args[1..]),
+        "playlist" => parse_playlist_args(&args[1..]),
+        "yt-check" => parse_yt_check_args(&args[1..]),
+        "probe" => match &args[1..] {
+            [] => Ok(CliAction::Help),
+            [url] => Ok(CliAction::Probe(url.clone())),
+            [_, extra, ..] => {
+                bail!("unexpected extra argument '{extra}' for probe. Usage: mh-cli probe <url>")
             }
-        }
-        "probe" => match args.get(1) {
-            Some(url) => Ok(CliAction::Probe(url.clone())),
-            None => Ok(CliAction::Help),
         },
         "download" => {
             let (positional, output_dir) = extract_download_options(&args[1..])?;
@@ -362,6 +794,28 @@ fn parse_args(args: &[String]) -> Result<CliAction> {
         "--version" | "-v" => Ok(CliAction::Version),
         "help" | "--help" | "-h" => Ok(CliAction::Help),
         _ => {
+            // Smart-route YouTube channels and playlists before generic media URLs.
+            if is_youtube_channel_target(first) {
+                let (extra, opts) = extract_youtube_opts(&args[1..], true)?;
+                if let Some(unexpected) = extra.first() {
+                    bail!("unexpected extra argument '{unexpected}' after channel target");
+                }
+                return Ok(CliAction::Channel {
+                    target: first.clone(),
+                    opts,
+                });
+            }
+            if is_youtube_playlist_url(first) {
+                let (extra, opts) = extract_youtube_opts(&args[1..], true)?;
+                if let Some(unexpected) = extra.first() {
+                    bail!("unexpected extra argument '{unexpected}' after playlist URL");
+                }
+                return Ok(CliAction::Playlist {
+                    target: first.clone(),
+                    opts,
+                });
+            }
+
             // Smart-route a direct media URL first so trailing `<preset>` and
             // `-o`/`--output <dir>` tokens are preserved instead of turning
             // `<url> <preset>` into a search query.
@@ -392,7 +846,11 @@ fn parse_args(args: &[String]) -> Result<CliAction> {
                         preset: QualityPreset::Video1080p,
                         output_dir: None,
                     }),
-                    RouteIntent::SearchQuery(query) => Ok(CliAction::Search(query)),
+                    RouteIntent::SearchQuery(query) => Ok(CliAction::Search {
+                        query,
+                        filter: SearchFilter::Videos,
+                        opts: YouTubeOpts::default(),
+                    }),
                     _ => Ok(CliAction::Help),
                 },
             }
@@ -412,12 +870,25 @@ fn print_help() {
          mh-cli tools update [tool|all] [--dry-run] [-y]       Update outdated tools\n  \
          mh-cli tools path [yt-dlp|ffmpeg|deno]                Print bin_dir or resolved tool path\n  \
          mh-cli tools remove <yt-dlp|ffmpeg|deno|all> [-y]     Remove managed binaries only\n  \
-         mh-cli feed [category]                                trending|music|gaming|tech|news|sports|education\n  \
-         mh-cli search <query...>                              Search YouTube\n  \
+         mh-cli feed [category] [yt-opts]                      trending|music|gaming|tech|news|sports|education\n  \
+         mh-cli search <query...> [--type <t>] [yt-opts]       all|videos|channels|playlists (default: videos)\n  \
+         mh-cli info <id-or-url> [--desc] [--related] [yt-opts] Inspect YouTube video metadata\n  \
+         mh-cli channel <@handle|id|url> [yt-opts]             List a channel's info and latest videos\n  \
+         mh-cli playlist <id-or-url> [yt-opts]                 List a playlist's videos\n  \
+         mh-cli yt-check [--country <CC>] [--lang <LL>]        Probe rustypipe and oxipipe backends\n  \
          mh-cli probe <url>                                    Show downloadable formats\n  \
          mh-cli download <url> [preset] [-o <dir>]             1080p|best|720p|480p|mp3|m4a\n  \
          mh-cli --version | -v                                 Print CLI version\n\n\
-         Smart routing: paste a media URL [preset] [-o <dir>] to download, or plain text to search."
+         YouTube options [yt-opts]:\n  \
+         --limit, -n <N>            Max items to print (default: 15, 0 = all)\n  \
+         --pages <N>                Pages to fetch (default: 1, max: 10)\n  \
+         --country <CC>             Country code (env: MH_COUNTRY, default: US)\n  \
+         --lang <LL>                Language code (env: MH_LANG, default: en)\n  \
+         --backend <name>           rustypipe|oxipipe (default: rustypipe)\n  \
+         --urls                     Print one URL per line\n  \
+         --json                     Print structured JSON output\n\n\
+         Smart routing: paste a video URL to download, @handle or channel URL to browse channel,\n\
+         playlist URL to browse playlist, or plain text to search."
     );
 }
 
@@ -828,12 +1299,57 @@ async fn run_tools(action: ToolsAction) -> Result<()> {
     }
 }
 
+fn env_non_empty(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn resolve_youtube_config(country: Option<&str>, lang: Option<&str>) -> YouTubeConfig {
+    let defaults = YouTubeConfig::default();
+    YouTubeConfig {
+        cache_dir: defaults.cache_dir,
+        country: country
+            .map(ToString::to_string)
+            .or_else(|| env_non_empty("MH_COUNTRY"))
+            .unwrap_or(defaults.country),
+        language: lang
+            .map(ToString::to_string)
+            .or_else(|| env_non_empty("MH_LANG"))
+            .unwrap_or(defaults.language),
+    }
+}
+
+fn build_youtube_engine(opts: &YouTubeOpts) -> Result<YouTubeEngine> {
+    let config = resolve_youtube_config(opts.country.as_deref(), opts.lang.as_deref());
+    Ok(YouTubeEngine::new_with_primary(config, opts.backend)?)
+}
+
+fn apply_limit<T>(items: &mut Vec<T>, limit: usize) {
+    if limit > 0 && items.len() > limit {
+        items.truncate(limit);
+    }
+}
+
+fn search_item_url(item: &SearchItem) -> String {
+    match item {
+        SearchItem::Video(video) => video.watch_url.clone(),
+        SearchItem::Channel { channel_id, .. } => {
+            format!("https://www.youtube.com/channel/{channel_id}")
+        }
+        SearchItem::Playlist { playlist_id, .. } => {
+            format!("https://www.youtube.com/playlist?list={playlist_id}")
+        }
+    }
+}
+
 fn print_videos(videos: &[VideoCard]) {
     if videos.is_empty() {
         println!("No videos found.");
         return;
     }
-    for (index, video) in videos.iter().take(15).enumerate() {
+    for (index, video) in videos.iter().enumerate() {
         let duration = format_duration(video.duration_secs, video.is_live);
         let badge = if duration.is_empty() {
             String::new()
@@ -851,25 +1367,338 @@ fn print_videos(videos: &[VideoCard]) {
     }
 }
 
-async fn feed(category: FeedCategory) -> Result<()> {
-    let engine = YouTubeEngine::new(YouTubeConfig::default())?;
-    let page = engine.fetch_feed(category, true).await?;
-    print_videos(&page.items);
+fn print_search_items(items: &[SearchItem]) {
+    if items.is_empty() {
+        println!("No results found.");
+        return;
+    }
+    for (index, item) in items.iter().enumerate() {
+        match item {
+            SearchItem::Video(video) => {
+                let duration = format_duration(video.duration_secs, video.is_live);
+                let badge = if duration.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{duration}] ")
+                };
+                println!(
+                    "{:>2}. {badge}{}\n    {} · {}\n    {}",
+                    index + 1,
+                    video.title,
+                    video.channel_name,
+                    video.views_text,
+                    video.watch_url
+                );
+            }
+            SearchItem::Channel {
+                channel_id,
+                name,
+                subscriber_count,
+                description,
+                ..
+            } => {
+                let subs = subscriber_count
+                    .as_deref()
+                    .map(|s| format!("{s} subscribers"))
+                    .unwrap_or_else(|| "Channel".to_string());
+                println!(
+                    "{:>2}. [CHANNEL] {name}\n    {subs} · https://www.youtube.com/channel/{channel_id}",
+                    index + 1
+                );
+                if !description.trim().is_empty() {
+                    println!("    {}", description.trim());
+                }
+            }
+            SearchItem::Playlist {
+                playlist_id,
+                title,
+                channel_name,
+                video_count,
+                ..
+            } => {
+                let count = video_count
+                    .map(|n| format!("{n} videos"))
+                    .unwrap_or_else(|| "Playlist".to_string());
+                let owner = if channel_name.is_empty() {
+                    String::new()
+                } else {
+                    format!("{channel_name} · ")
+                };
+                println!(
+                    "{:>2}. [PLAYLIST] {title}\n    {owner}{count} · https://www.youtube.com/playlist?list={playlist_id}",
+                    index + 1
+                );
+            }
+        }
+    }
+}
+
+async fn paginate_videos(
+    engine: &YouTubeEngine,
+    mut items: Vec<VideoCard>,
+    mut cursor: Option<PageCursor>,
+    opts: &YouTubeOpts,
+) -> Result<Vec<VideoCard>> {
+    let mut fetched_pages = 1;
+    while fetched_pages < opts.pages
+        && (opts.limit == 0 || items.len() < opts.limit)
+        && let Some(next) = cursor
+    {
+        let page = engine.fetch_more_videos(&next).await?;
+        items.extend(page.items);
+        cursor = page.next_cursor;
+        fetched_pages += 1;
+    }
+    apply_limit(&mut items, opts.limit);
+    Ok(items)
+}
+
+async fn feed(category: FeedCategory, opts: YouTubeOpts) -> Result<()> {
+    let engine = build_youtube_engine(&opts)?;
+    let first = engine.fetch_feed(category, true).await?;
+    let videos = paginate_videos(&engine, first.items, first.next_cursor, &opts).await?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&videos)?);
+    } else if opts.urls {
+        for video in &videos {
+            println!("{}", video.watch_url);
+        }
+    } else {
+        print_videos(&videos);
+    }
     Ok(())
 }
 
-async fn search(query: &str) -> Result<()> {
-    let engine = YouTubeEngine::new(YouTubeConfig::default())?;
-    let page = engine.search(query, SearchFilter::Videos).await?;
-    let videos: Vec<VideoCard> = page
-        .items
-        .into_iter()
-        .filter_map(|item| match item {
-            SearchItem::Video(card) => Some(card),
-            _ => None,
-        })
-        .collect();
-    print_videos(&videos);
+async fn search(query: &str, filter: SearchFilter, opts: YouTubeOpts) -> Result<()> {
+    let engine = build_youtube_engine(&opts)?;
+    let first = engine.search(query, filter).await?;
+    let mut items = first.items;
+    let mut cursor = first.next_cursor;
+    let mut fetched_pages = 1;
+    while fetched_pages < opts.pages
+        && (opts.limit == 0 || items.len() < opts.limit)
+        && let Some(next) = cursor
+    {
+        let page = engine.fetch_more_search(&next).await?;
+        items.extend(page.items);
+        cursor = page.next_cursor;
+        fetched_pages += 1;
+    }
+    apply_limit(&mut items, opts.limit);
+
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else if opts.urls {
+        for item in &items {
+            println!("{}", search_item_url(item));
+        }
+    } else {
+        print_search_items(&items);
+    }
+    Ok(())
+}
+
+fn print_video_info(info: &VideoInfo, show_desc: bool, show_related: bool, limit: usize) {
+    let duration = format_duration(info.card.duration_secs, info.card.is_live);
+    if duration.is_empty() {
+        println!("{}", info.card.title);
+    } else {
+        println!("[{duration}] {}", info.card.title);
+    }
+
+    let subs = info
+        .subscriber_count_text
+        .as_deref()
+        .map(|s| format!(" ({s} subscribers)"))
+        .unwrap_or_default();
+    println!("Channel: {}{subs}", info.card.channel_name);
+
+    let mut stats = Vec::new();
+    if !info.card.views_text.is_empty() {
+        stats.push(info.card.views_text.clone());
+    }
+    if let Some(likes) = &info.likes_text {
+        stats.push(format!("{likes} likes"));
+    }
+    if !info.card.published_text.is_empty() {
+        stats.push(info.card.published_text.clone());
+    }
+    if !stats.is_empty() {
+        println!("Stats:   {}", stats.join(" · "));
+    }
+    println!("URL:     {}", info.card.watch_url);
+
+    let desc = info.description.trim();
+    if !desc.is_empty() {
+        println!();
+        if show_desc {
+            println!("{desc}");
+        } else {
+            let preview: Vec<&str> = desc
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .take(3)
+                .collect();
+            println!("{}", preview.join("\n"));
+            if desc.lines().filter(|l| !l.trim().is_empty()).count() > 3 {
+                println!("... (use --desc for full description)");
+            }
+        }
+    }
+
+    if show_related {
+        println!("\nRelated videos:");
+        let mut related = info.related.clone();
+        apply_limit(&mut related, limit);
+        print_videos(&related);
+    }
+}
+
+async fn info(target: &str, show_desc: bool, show_related: bool, opts: YouTubeOpts) -> Result<()> {
+    let engine = build_youtube_engine(&opts)?;
+    let video_id = extract_video_id(target);
+    let info = engine.get_video_info(&video_id).await?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+    } else if opts.urls {
+        if show_related {
+            let mut related = info.related;
+            apply_limit(&mut related, opts.limit);
+            for video in &related {
+                println!("{}", video.watch_url);
+            }
+        } else {
+            println!("{}", info.card.watch_url);
+        }
+    } else {
+        print_video_info(&info, show_desc, show_related, opts.limit);
+    }
+    Ok(())
+}
+
+fn print_channel(info: &ChannelInfo) {
+    let subs = info
+        .subscriber_count
+        .as_deref()
+        .map(|s| format!(" · {s} subscribers"))
+        .unwrap_or_default();
+    println!("{}{subs}", info.name);
+    println!("https://www.youtube.com/channel/{}", info.channel_id);
+    if !info.description.trim().is_empty() {
+        let first_line = info
+            .description
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        if !first_line.is_empty() {
+            println!("{first_line}");
+        }
+    }
+    println!();
+    print_videos(&info.videos);
+}
+
+async fn channel(target: &str, opts: YouTubeOpts) -> Result<()> {
+    let engine = build_youtube_engine(&opts)?;
+    let (mut info, cursor) = engine.get_channel(target).await?;
+    info.videos = paginate_videos(&engine, info.videos, cursor, &opts).await?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+    } else if opts.urls {
+        for video in &info.videos {
+            println!("{}", video.watch_url);
+        }
+    } else {
+        print_channel(&info);
+    }
+    Ok(())
+}
+
+fn print_playlist(info: &PlaylistInfo) {
+    let mut meta = Vec::new();
+    if !info.channel_name.is_empty() {
+        meta.push(info.channel_name.clone());
+    }
+    if let Some(count) = info.video_count {
+        meta.push(format!("{count} videos"));
+    }
+    println!("{}", info.title);
+    if !meta.is_empty() {
+        println!("{}", meta.join(" · "));
+    }
+    println!("https://www.youtube.com/playlist?list={}", info.playlist_id);
+    println!();
+    print_videos(&info.videos);
+}
+
+async fn playlist(target: &str, opts: YouTubeOpts) -> Result<()> {
+    let engine = build_youtube_engine(&opts)?;
+    let playlist_id = extract_playlist_id(target);
+    let (mut info, cursor) = engine.get_playlist(&playlist_id).await?;
+    info.videos = paginate_videos(&engine, info.videos, cursor, &opts).await?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+    } else if opts.urls {
+        for video in &info.videos {
+            println!("{}", video.watch_url);
+        }
+    } else {
+        print_playlist(&info);
+    }
+    Ok(())
+}
+
+async fn probe_backend(
+    label: &str,
+    kind: BackendKind,
+    base_config: &YouTubeConfig,
+) -> (String, bool) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "mh-cli-yt-check-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    let config = YouTubeConfig {
+        cache_dir: temp_dir.clone(),
+        country: base_config.country.clone(),
+        language: base_config.language.clone(),
+    };
+    let started = Instant::now();
+    // Note: YouTubeEngine wraps both backends with automatic failover, so each
+    // isolated instance probes with `kind` as primary and reports combined errors
+    // if both fail.
+    let result = match YouTubeEngine::new_with_primary(config, kind) {
+        Ok(engine) => engine
+            .get_video_info(YT_CHECK_PROBE_VIDEO_ID)
+            .await
+            .map(|_| ()),
+        Err(error) => Err(error),
+    };
+    let elapsed_ms = started.elapsed().as_millis();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    match result {
+        Ok(()) => (format!("{label:<10} OK    ({elapsed_ms} ms)"), true),
+        Err(error) => (format!("{label:<10} FAIL  ({elapsed_ms} ms) — {error}"), false),
+    }
+}
+
+async fn yt_check(country: Option<String>, lang: Option<String>) -> Result<()> {
+    let base_config = resolve_youtube_config(country.as_deref(), lang.as_deref());
+    let (rusty, oxi) = tokio::join!(
+        probe_backend("rustypipe", BackendKind::RustyPipe, &base_config),
+        probe_backend("oxipipe", BackendKind::OxiPipe, &base_config),
+    );
+    println!("{}", rusty.0);
+    println!("{}", oxi.0);
+    if !rusty.1 && !oxi.1 {
+        bail!("both YouTube backends failed health check");
+    }
     Ok(())
 }
 
@@ -1061,8 +1890,21 @@ async fn main() {
         Ok(CliAction::Doctor) => doctor().await,
         Ok(CliAction::Setup { dry_run, yes }) => setup(dry_run, yes).await,
         Ok(CliAction::Tools(action)) => run_tools(action).await,
-        Ok(CliAction::Feed(category)) => feed(category).await,
-        Ok(CliAction::Search(query)) => search(&query).await,
+        Ok(CliAction::Feed { category, opts }) => feed(category, opts).await,
+        Ok(CliAction::Search {
+            query,
+            filter,
+            opts,
+        }) => search(&query, filter, opts).await,
+        Ok(CliAction::Info {
+            target,
+            desc,
+            related,
+            opts,
+        }) => info(&target, desc, related, opts).await,
+        Ok(CliAction::Channel { target, opts }) => channel(&target, opts).await,
+        Ok(CliAction::Playlist { target, opts }) => playlist(&target, opts).await,
+        Ok(CliAction::YtCheck { country, lang }) => yt_check(country, lang).await,
         Ok(CliAction::Probe(url)) => probe(&url).await,
         Ok(CliAction::Download {
             url,
@@ -1117,19 +1959,32 @@ mod tests {
         assert_eq!(parse_args(&args(&["-v"])).unwrap(), CliAction::Version);
         assert_eq!(
             parse_args(&args(&["feed"])).unwrap(),
-            CliAction::Feed(FeedCategory::Trending)
+            CliAction::Feed {
+                category: FeedCategory::Trending,
+                opts: YouTubeOpts::default(),
+            }
         );
         assert_eq!(
             parse_args(&args(&["feed", "tech"])).unwrap(),
-            CliAction::Feed(FeedCategory::Tech)
+            CliAction::Feed {
+                category: FeedCategory::Tech,
+                opts: YouTubeOpts::default(),
+            }
         );
         assert_eq!(
             parse_args(&args(&["feed", "MUSIC"])).unwrap(),
-            CliAction::Feed(FeedCategory::Music)
+            CliAction::Feed {
+                category: FeedCategory::Music,
+                opts: YouTubeOpts::default(),
+            }
         );
         assert_eq!(
             parse_args(&args(&["search", "rust", "gpui"])).unwrap(),
-            CliAction::Search("rust gpui".to_string())
+            CliAction::Search {
+                query: "rust gpui".to_string(),
+                filter: SearchFilter::Videos,
+                opts: YouTubeOpts::default(),
+            }
         );
         assert_eq!(
             parse_args(&args(&["probe", "https://youtu.be/dQw4w9WgXcQ"])).unwrap(),
@@ -1150,6 +2005,268 @@ mod tests {
                 preset: QualityPreset::Video1080p,
                 output_dir: None,
             }
+        );
+    }
+
+    #[test]
+    fn parses_youtube_subcommands_and_shared_opts() {
+        assert_eq!(
+            parse_args(&args(&[
+                "feed",
+                "gaming",
+                "-n",
+                "0",
+                "--pages",
+                "3",
+                "--country",
+                "EG",
+                "--lang=ar",
+                "--backend",
+                "oxipipe",
+                "--json"
+            ]))
+            .unwrap(),
+            CliAction::Feed {
+                category: FeedCategory::Gaming,
+                opts: YouTubeOpts {
+                    limit: 0,
+                    pages: 3,
+                    country: Some("EG".to_string()),
+                    lang: Some("ar".to_string()),
+                    backend: BackendKind::OxiPipe,
+                    urls: false,
+                    json: true,
+                },
+            }
+        );
+
+        assert_eq!(
+            parse_args(&args(&[
+                "search",
+                "rust",
+                "async",
+                "--type",
+                "channels",
+                "--limit=5",
+                "--pages=2",
+                "--urls"
+            ]))
+            .unwrap(),
+            CliAction::Search {
+                query: "rust async".to_string(),
+                filter: SearchFilter::Channels,
+                opts: YouTubeOpts {
+                    limit: 5,
+                    pages: 2,
+                    urls: true,
+                    ..YouTubeOpts::default()
+                },
+            }
+        );
+
+        assert_eq!(
+            parse_args(&args(&[
+                "search",
+                "--type=all",
+                "gpui",
+                "--backend=rustypipe"
+            ]))
+            .unwrap(),
+            CliAction::Search {
+                query: "gpui".to_string(),
+                filter: SearchFilter::All,
+                opts: YouTubeOpts::default(),
+            }
+        );
+
+        assert_eq!(
+            parse_args(&args(&[
+                "info",
+                "https://youtu.be/dQw4w9WgXcQ",
+                "--desc",
+                "--related",
+                "--limit",
+                "8",
+                "--json"
+            ]))
+            .unwrap(),
+            CliAction::Info {
+                target: "https://youtu.be/dQw4w9WgXcQ".to_string(),
+                desc: true,
+                related: true,
+                opts: YouTubeOpts {
+                    limit: 8,
+                    json: true,
+                    ..YouTubeOpts::default()
+                },
+            }
+        );
+
+        assert_eq!(
+            parse_args(&args(&["channel", "@veritasium", "--pages", "2", "--urls"])).unwrap(),
+            CliAction::Channel {
+                target: "@veritasium".to_string(),
+                opts: YouTubeOpts {
+                    pages: 2,
+                    urls: true,
+                    ..YouTubeOpts::default()
+                },
+            }
+        );
+
+        assert_eq!(
+            parse_args(&args(&[
+                "playlist",
+                "https://www.youtube.com/playlist?list=PL12345",
+                "--limit",
+                "20",
+                "--json"
+            ]))
+            .unwrap(),
+            CliAction::Playlist {
+                target: "https://www.youtube.com/playlist?list=PL12345".to_string(),
+                opts: YouTubeOpts {
+                    limit: 20,
+                    json: true,
+                    ..YouTubeOpts::default()
+                },
+            }
+        );
+
+        assert_eq!(
+            parse_args(&args(&["yt-check"])).unwrap(),
+            CliAction::YtCheck {
+                country: None,
+                lang: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["yt-check", "--country", "EG", "--lang=ar"])).unwrap(),
+            CliAction::YtCheck {
+                country: Some("EG".to_string()),
+                lang: Some("ar".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_youtube_flags_and_trailing_args() {
+        // Strict trailing argument checks.
+        assert!(parse_args(&args(&["feed", "tech", "extra"])).is_err());
+        assert!(parse_args(&args(&["probe", "https://youtu.be/dQw4w9WgXcQ", "extra"])).is_err());
+        assert!(parse_args(&args(&["info", "abc", "extra"])).is_err());
+        assert!(parse_args(&args(&["channel", "@foo", "extra"])).is_err());
+        assert!(parse_args(&args(&["playlist", "PL123", "extra"])).is_err());
+        assert!(parse_args(&args(&["yt-check", "extra"])).is_err());
+
+        // Missing required targets when flags are given.
+        assert!(parse_args(&args(&["search", "--type", "videos"])).is_err());
+        assert!(parse_args(&args(&["info", "--desc"])).is_err());
+        assert!(parse_args(&args(&["channel", "--urls"])).is_err());
+        assert!(parse_args(&args(&["playlist", "--json"])).is_err());
+
+        // Invalid option values and mutually exclusive flags.
+        assert!(parse_args(&args(&["feed", "--pages", "0"])).is_err());
+        assert!(parse_args(&args(&["feed", "--pages", "11"])).is_err());
+        assert!(parse_args(&args(&["feed", "--limit", "abc"])).is_err());
+        assert!(parse_args(&args(&["feed", "--backend", "invidious"])).is_err());
+        assert!(parse_args(&args(&["feed", "--urls", "--json"])).is_err());
+        assert!(parse_args(&args(&["feed", "--bogus"])).is_err());
+        assert!(parse_args(&args(&["search", "rust", "--type", "shorts"])).is_err());
+        assert!(parse_args(&args(&["info", "abc", "--bogus"])).is_err());
+        assert!(parse_args(&args(&["yt-check", "--json"])).is_err());
+        assert!(parse_args(&args(&["feed", "--country"])).is_err());
+        assert!(parse_args(&args(&["feed", "--lang="])).is_err());
+    }
+
+    #[test]
+    fn smart_routes_channels_playlists_videos_and_queries() {
+        // Bare @handle and channel URLs -> Channel.
+        assert_eq!(
+            parse_args(&args(&["@veritasium"])).unwrap(),
+            CliAction::Channel {
+                target: "@veritasium".to_string(),
+                opts: YouTubeOpts::default(),
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["@veritasium", "--limit", "5", "--urls"])).unwrap(),
+            CliAction::Channel {
+                target: "@veritasium".to_string(),
+                opts: YouTubeOpts {
+                    limit: 5,
+                    urls: true,
+                    ..YouTubeOpts::default()
+                },
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["https://www.youtube.com/@veritasium"])).unwrap(),
+            CliAction::Channel {
+                target: "https://www.youtube.com/@veritasium".to_string(),
+                opts: YouTubeOpts::default(),
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["https://youtube.com/channel/UC123456"])).unwrap(),
+            CliAction::Channel {
+                target: "https://youtube.com/channel/UC123456".to_string(),
+                opts: YouTubeOpts::default(),
+            }
+        );
+
+        // Playlist URLs -> Playlist.
+        assert_eq!(
+            parse_args(&args(&[
+                "https://www.youtube.com/playlist?list=PLabcdef",
+                "--pages",
+                "2"
+            ]))
+            .unwrap(),
+            CliAction::Playlist {
+                target: "https://www.youtube.com/playlist?list=PLabcdef".to_string(),
+                opts: YouTubeOpts {
+                    pages: 2,
+                    ..YouTubeOpts::default()
+                },
+            }
+        );
+
+        // Extra positional arg after smart-routed channel/playlist is rejected.
+        assert!(parse_args(&args(&["@veritasium", "unexpected"])).is_err());
+        assert!(
+            parse_args(&args(&[
+                "https://www.youtube.com/playlist?list=PLabcdef",
+                "unexpected"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn extracts_video_and_playlist_ids() {
+        assert_eq!(extract_video_id("dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+        assert_eq!(
+            extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s"),
+            "dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            extract_video_id("https://youtu.be/dQw4w9WgXcQ?si=abc"),
+            "dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            extract_video_id("https://www.youtube.com/shorts/dQw4w9WgXcQ"),
+            "dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            extract_video_id("https://m.youtube.com/live/dQw4w9WgXcQ?feature=share"),
+            "dQw4w9WgXcQ"
+        );
+
+        assert_eq!(extract_playlist_id("PL12345"), "PL12345");
+        assert_eq!(
+            extract_playlist_id("https://www.youtube.com/playlist?list=PL12345&si=xyz"),
+            "PL12345"
         );
     }
 
@@ -1351,7 +2468,11 @@ mod tests {
         );
         assert_eq!(
             parse_args(&args(&["rust", "tutorial"])).unwrap(),
-            CliAction::Search("rust tutorial".to_string())
+            CliAction::Search {
+                query: "rust tutorial".to_string(),
+                filter: SearchFilter::Videos,
+                opts: YouTubeOpts::default(),
+            }
         );
         assert_eq!(parse_args(&args(&[])).unwrap(), CliAction::Help);
         assert_eq!(parse_args(&args(&["--help"])).unwrap(), CliAction::Help);

@@ -17,4 +17,5 @@ mh-downloader.workspace = true
 mh-router.workspace = true
 mh-tools.workspace = true
 mh-youtube.workspace = true
+serde_json.workspace = true
 tokio.workspace = true

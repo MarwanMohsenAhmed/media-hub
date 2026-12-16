@@ -3485,6 +3485,7 @@ dependencies = [
  "mh-router",
  "mh-tools",
  "mh-youtube",
+ "serde_json",
  "tokio",
 ]
 
