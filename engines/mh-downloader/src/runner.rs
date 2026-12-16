@@ -371,7 +371,18 @@ pub async fn run_ytdlp_download(
                 let _ = stderr_task.await;
                 return Ok(RunOutcome::Cancelled);
             }
-            _ = tokio::time::sleep_until(last_activity + std::time::Duration::from_secs(90)) => {
+            // Merging a multi-GB file with FFmpeg emits no stdout
+            // for minutes; the 90s stall watchdog must not kill it
+            // (found live: a completed 2.5 GiB best download was
+            // reported stalled during merge). Downloads keep 90s.
+            _ = tokio::time::sleep_until(
+                last_activity
+                    + std::time::Duration::from_secs(if merging_notified {
+                        30 * 60
+                    } else {
+                        90
+                    }),
+            ) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 let _ = stderr_task.await;
