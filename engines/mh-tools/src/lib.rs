@@ -13,11 +13,15 @@ pub mod detect;
 pub mod install;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_channel::Sender;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::{Mutex, MutexGuard};
+
+use crate::install::{EXTRACT_PROGRESS_END, ProgressReporter};
 
 /// Errors from detecting or installing an external tool.
 #[derive(Debug, Error)]
@@ -164,10 +168,9 @@ pub enum EnsureOutcome {
     Installed(ToolInfo),
     /// Was present but outdated; patched/updated in place.
     Updated(ToolInfo),
-    /// A download is needed but this tool is not critical
-    /// (FFmpeg/Deno) and approval was not given; nothing was
-    /// downloaded. yt-dlp is the critical tool and updates
-    /// without asking because extractors break constantly.
+    /// A download or update is needed, and explicit approval was not
+    /// given; nothing was downloaded. All tools — including yt-dlp,
+    /// FFmpeg, and Deno — require approval before downloading.
     NeedsApproval(ToolInfo),
 }
 
@@ -182,10 +185,31 @@ impl EnsureOutcome {
     }
 }
 
+/// Per-tool async mutexes shared across cloned [`ToolManager`]
+/// handles so concurrent installs of the same tool serialize while
+/// different tools can still install in parallel.
+#[derive(Debug, Default)]
+struct InstallLocks {
+    ytdlp: Mutex<()>,
+    ffmpeg: Mutex<()>,
+    deno: Mutex<()>,
+}
+
+impl InstallLocks {
+    async fn lock_for(&self, kind: ToolKind) -> MutexGuard<'_, ()> {
+        match kind {
+            ToolKind::YtDlp => self.ytdlp.lock().await,
+            ToolKind::Ffmpeg => self.ffmpeg.lock().await,
+            ToolKind::Deno => self.deno.lock().await,
+        }
+    }
+}
+
 /// Owns the managed bin directory and answers toolchain questions.
 #[derive(Debug, Clone)]
 pub struct ToolManager {
     bin_dir: PathBuf,
+    install_locks: Arc<InstallLocks>,
 }
 
 impl ToolManager {
@@ -195,7 +219,10 @@ impl ToolManager {
     }
 
     pub fn with_bin_dir(bin_dir: PathBuf) -> Self {
-        Self { bin_dir }
+        Self {
+            bin_dir,
+            install_locks: Arc::new(InstallLocks::default()),
+        }
     }
 
     pub fn bin_dir(&self) -> &Path {
@@ -203,7 +230,8 @@ impl ToolManager {
     }
 
     /// Locate a tool: managed bin directory first, then system
-    /// `PATH`, then common user-local directories.
+    /// `PATH`, then common user-local directories (and standard
+    /// Homebrew/local paths on macOS).
     pub fn find(&self, kind: ToolKind) -> Option<PathBuf> {
         detect::find_binary(&self.bin_dir, kind)
     }
@@ -223,15 +251,35 @@ impl ToolManager {
     }
 
     /// Install or update a tool in the managed bin directory,
-    /// reporting progress when a channel is provided, then inspect
-    /// the result so the caller gets its path and version.
+    /// reporting monotonic progress when a channel is provided, then
+    /// inspect the result so the caller gets its path and version.
+    /// Concurrent installs of the same tool serialize automatically.
     pub async fn install_or_update(
         &self,
         kind: ToolKind,
         progress: Option<Sender<InstallProgress>>,
     ) -> Result<ToolInfo, ToolError> {
-        install::install_tool(&self.bin_dir, kind, progress).await?;
-        Ok(detect::inspect_tool(&self.bin_dir, kind).await)
+        let _guard = self.install_locks.lock_for(kind).await;
+        let reporter = ProgressReporter::new(kind, progress);
+        self.install_or_update_unlocked(kind, &reporter).await
+    }
+
+    async fn install_or_update_unlocked(
+        &self,
+        kind: ToolKind,
+        reporter: &ProgressReporter,
+    ) -> Result<ToolInfo, ToolError> {
+        install::install_tool_with_reporter(&self.bin_dir, kind, reporter, false).await?;
+        reporter.emit(
+            EXTRACT_PROGRESS_END,
+            format!("Verifying {}...", kind.display_name()),
+            false,
+        );
+        let info = detect::inspect_tool(&self.bin_dir, kind).await;
+        reporter
+            .finish(format!("{} is ready", kind.display_name()))
+            .await;
+        Ok(info)
     }
 
     /// Latest available version when the installed copy is
@@ -247,15 +295,15 @@ impl ToolManager {
     }
 
     /// Make sure a tool is present and current, downloading only
-    /// when genuinely needed:
+    /// when genuinely needed and explicitly approved:
     /// 1. Inspect first — managed bin, then PATH, then common
     ///    user-local directories (fallback search).
     /// 2. If ready, compare against the latest upstream release
     ///    where that is knowable (yt-dlp, Deno). Current or
     ///    unknowable (offline, FFmpeg rolling builds) means no
     ///    download at all.
-    /// 3. If outdated, patch in place when the managed copy
-    ///    supports self-update (yt-dlp `-U`, `deno upgrade`),
+    /// 3. If outdated and approved, patch in place when the managed
+    ///    copy supports self-update (yt-dlp `-U`, `deno upgrade`),
     ///    otherwise install the managed copy.
     /// 4. Only a tool missing everywhere is downloaded fresh.
     pub async fn ensure_tool(
@@ -264,66 +312,66 @@ impl ToolManager {
         progress: Option<Sender<InstallProgress>>,
         approved: bool,
     ) -> Result<EnsureOutcome, ToolError> {
-        let emit = |fraction: f32, message: &str, done: bool| {
-            if let Some(tx) = &progress {
-                let _ = tx.try_send(InstallProgress {
-                    tool: kind,
-                    fraction,
-                    message: message.to_string(),
-                    done,
-                });
-            }
-        };
-        emit(0.08, "Inspecting installed tool...", false);
+        let _guard = self.install_locks.lock_for(kind).await;
+        let reporter = ProgressReporter::new(kind, progress);
+
+        reporter.emit(0.02, "Inspecting installed tool...", false);
         let current = detect::inspect_tool(&self.bin_dir, kind).await;
-        // yt-dlp is critical (site extractors break weekly) and
-        // updates freely; FFmpeg and Deno change slowly, so any
-        // download for them needs explicit approval first.
+        // All tools — including yt-dlp, FFmpeg, and Deno — require
+        // explicit approval before downloading or updating.
         let may_download = approved;
         if !current.is_ready() {
             if !may_download {
-                emit(1.0, "Confirmation required", true);
+                reporter.finish("Confirmation required").await;
                 return Ok(EnsureOutcome::NeedsApproval(current));
             }
-            let info = self.install_or_update(kind, progress).await?;
+            let info = self.install_or_update_unlocked(kind, &reporter).await?;
             return Ok(EnsureOutcome::Installed(info));
         }
-        emit(0.25, "Checking latest release...", false);
+        reporter.emit(0.05, "Checking latest release...", false);
         let Some(latest) = latest_version(kind).await else {
-            emit(1.0, "Up to date", true);
+            reporter.finish("Up to date").await;
             return Ok(EnsureOutcome::AlreadyReady(current));
         };
         let installed = current.version.clone().unwrap_or_default();
         if !version_is_older(&installed, &latest) {
-            emit(1.0, "Already up to date", true);
+            reporter.finish("Already up to date").await;
             return Ok(EnsureOutcome::AlreadyReady(current));
         }
         if !may_download {
-            emit(1.0, "Confirmation required", true);
+            reporter.finish("Confirmation required").await;
             return Ok(EnsureOutcome::NeedsApproval(current));
         }
         // Outdated: patch the managed copy in place when possible.
         if current.is_managed
             && let Some(path) = &current.path
         {
-            emit(0.55, "Updating in place...", false);
+            reporter.emit(0.55, "Updating in place...", false);
             if self_update(kind, path).await {
+                reporter.emit(
+                    EXTRACT_PROGRESS_END,
+                    format!("Verifying {}...", kind.display_name()),
+                    false,
+                );
                 let info = detect::inspect_tool(&self.bin_dir, kind).await;
                 if info.is_ready() {
-                    emit(1.0, "Updated", true);
+                    reporter.finish("Updated").await;
                     return Ok(EnsureOutcome::Updated(info));
                 }
             }
         }
-        let info = self.install_or_update(kind, progress).await?;
+        let info = self.install_or_update_unlocked(kind, &reporter).await?;
         Ok(EnsureOutcome::Updated(info))
     }
 }
 
-/// Latest upstream version for tools with a knowable release
-/// stream. FFmpeg builds are rolling and version strings vary by
-/// builder, so a ready FFmpeg is treated as current. Any network
-/// failure returns None, which callers treat as "do not download".
+/// Latest upstream version for tools with a knowable release stream,
+/// resolved via a `HEAD` request to `github.com/{repo}/releases/latest`
+/// with redirects disabled so we avoid the GitHub REST API and its
+/// unauthenticated rate limit. FFmpeg builds are rolling and version
+/// strings vary by builder, so a ready FFmpeg is treated as current.
+/// Any network failure returns `None`, which callers treat as "do not
+/// download".
 async fn latest_version(kind: ToolKind) -> Option<String> {
     let repo = match kind {
         ToolKind::YtDlp => "yt-dlp/yt-dlp",
@@ -332,45 +380,63 @@ async fn latest_version(kind: ToolKind) -> Option<String> {
     };
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("MediaHub/3.0 (ToolManager)")
         .build()
         .ok()?;
-    let body = client
-        .get(format!(
-            "https://api.github.com/repos/{repo}/releases/latest"
-        ))
+    let response = client
+        .head(format!("https://github.com/{repo}/releases/latest"))
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .text()
-        .await
         .ok()?;
-    // Minimal tag extraction; a full JSON dependency is not
-    // warranted for one field.
-    let marker = "\"tag_name\": \"";
-    let start = body.find(marker)? + marker.len();
-    let tag = body[start..].split('"').next()?;
-    Some(tag.trim_start_matches('v').to_string())
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()?;
+    parse_release_tag_from_location(location)
+}
+
+/// Extract a release version tag from a GitHub `/releases/tag/<tag>`
+/// redirect `Location` header, stripping a leading `v`.
+fn parse_release_tag_from_location(location: &str) -> Option<String> {
+    let without_query = location.split(['?', '#']).next()?.trim_end_matches('/');
+    let marker = "/releases/tag/";
+    let start = without_query.find(marker)? + marker.len();
+    let tag = &without_query[start..];
+    if tag.is_empty() || tag.contains('/') {
+        return None;
+    }
+    let normalized = tag.trim_start_matches('v');
+    (!normalized.is_empty()).then(|| normalized.to_string())
 }
 
 /// Numeric dotted-version comparison; non-numeric suffixes are
-/// ignored per component.
+/// ignored per component, shorter vectors are padded with trailing
+/// zeros, and values whose first component has no leading digits
+/// return `false` so unparseable strings never trigger update loops.
 fn version_is_older(installed: &str, latest: &str) -> bool {
-    let parse = |value: &str| -> Vec<u64> {
-        value
-            .split('.')
-            .map(|part| {
-                part.chars()
-                    .take_while(|ch| ch.is_ascii_digit())
-                    .collect::<String>()
-                    .parse()
-                    .unwrap_or(0)
-            })
-            .collect()
+    let parse = |value: &str| -> Option<Vec<u64>> {
+        let mut parts = value.split('.');
+        let first = parts.next()?;
+        let first_digits: String = first.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if first_digits.is_empty() {
+            return None;
+        }
+        let mut nums = vec![first_digits.parse::<u64>().ok()?];
+        for part in parts {
+            let digits: String = part.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            nums.push(digits.parse::<u64>().unwrap_or(0));
+        }
+        Some(nums)
     };
-    parse(installed) < parse(latest)
+    let (Some(mut installed_nums), Some(mut latest_nums)) = (parse(installed), parse(latest)) else {
+        return false;
+    };
+    let len = installed_nums.len().max(latest_nums.len());
+    installed_nums.resize(len, 0);
+    latest_nums.resize(len, 0);
+    installed_nums < latest_nums
 }
 
 /// Patch a managed copy in place via its own updater. Returns
@@ -383,6 +449,7 @@ async fn self_update(kind: ToolKind, path: &std::path::Path) -> bool {
     };
     let mut cmd = tokio::process::Command::new(path);
     cmd.arg(arg);
+    cmd.kill_on_drop(true);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x0800_0000);
     matches!(
@@ -415,6 +482,15 @@ mod tests {
                 ToolStatus::Missing
             },
         })
+    }
+
+    fn write_fake_exe(path: &Path) {
+        std::fs::write(path, b"fake").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     #[test]
@@ -462,7 +538,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mh-tools-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join(ToolKind::YtDlp.executable_name());
-        std::fs::write(&exe, b"fake").unwrap();
+        write_fake_exe(&exe);
 
         let manager = ToolManager::with_bin_dir(dir.clone());
         assert_eq!(manager.bin_dir(), dir.as_path());
@@ -486,7 +562,7 @@ mod tests {
             std::env::temp_dir().join(format!("mh-tools-managed-first-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join(ToolKind::YtDlp.executable_name());
-        std::fs::write(&exe, b"fake").unwrap();
+        write_fake_exe(&exe);
 
         let manager = ToolManager::with_bin_dir(dir.clone());
         assert_eq!(manager.find(ToolKind::YtDlp), Some(exe.clone()));
@@ -502,11 +578,71 @@ mod tests {
     }
 
     #[test]
-    fn version_comparison_is_numeric() {
+    fn version_comparison_is_numeric_padded_and_safe() {
         assert!(version_is_older("2026.12.12", "2027.01.01"));
         assert!(!version_is_older("2026.12.12", "2026.12.12"));
         assert!(!version_is_older("2.9.9", "2.9.8"));
         assert!(version_is_older("2.9.9", "2.10.0"));
+        // Trailing-zero padding avoids false positives on equal versions.
+        assert!(!version_is_older("2.1", "2.1.0"));
+        assert!(!version_is_older("2.1.0", "2.1"));
+        assert!(version_is_older("2.1", "2.1.1"));
+        // Non-digit first component returns false instead of parsing as 0.
+        assert!(!version_is_older("deno", "2.1.4"));
+        assert!(!version_is_older("v2.1.4", "2.2.0"));
+        assert!(!version_is_older("", "1.0.0"));
+        assert!(!version_is_older("2.1.0", "invalid"));
+    }
+
+    #[test]
+    fn parse_release_tag_from_github_location() {
+        assert_eq!(
+            parse_release_tag_from_location(
+                "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12"
+            )
+            .as_deref(),
+            Some("2026.12.12")
+        );
+        assert_eq!(
+            parse_release_tag_from_location(
+                "https://github.com/denoland/deno/releases/tag/v2.1.4"
+            )
+            .as_deref(),
+            Some("2.1.4")
+        );
+        assert_eq!(
+            parse_release_tag_from_location("/denoland/deno/releases/tag/v2.9.8/?foo=bar")
+                .as_deref(),
+            Some("2.9.8")
+        );
+        // Redirects without `/releases/tag/<tag>` must return None.
+        assert_eq!(
+            parse_release_tag_from_location("https://github.com/yt-dlp/yt-dlp/releases"),
+            None
+        );
+        assert_eq!(
+            parse_release_tag_from_location("https://github.com/yt-dlp/yt-dlp/releases/tag/"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn per_tool_install_lock_serializes_same_tool_and_allows_parallel_others() {
+        let manager = ToolManager::with_bin_dir(std::env::temp_dir());
+        let cloned = manager.clone();
+
+        // Hold the FFmpeg lock on the original manager.
+        let guard = manager.install_locks.lock_for(ToolKind::Ffmpeg).await;
+
+        // A cloned manager must NOT be able to acquire FFmpeg immediately.
+        assert!(cloned.install_locks.ffmpeg.try_lock().is_err());
+        // Different tools remain unlocked and can proceed in parallel.
+        assert!(cloned.install_locks.ytdlp.try_lock().is_ok());
+        assert!(cloned.install_locks.deno.try_lock().is_ok());
+
+        drop(guard);
+        // Once released, FFmpeg can be acquired again.
+        assert!(cloned.install_locks.ffmpeg.try_lock().is_ok());
     }
 
     #[test]
