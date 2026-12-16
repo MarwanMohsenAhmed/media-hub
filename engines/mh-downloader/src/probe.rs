@@ -182,12 +182,33 @@ fn label_size(bytes: u64) -> String {
     }
 }
 
+/// Friendly codec tag so users never face raw codec strings:
+/// H.264 plays everywhere, VP9 is smaller, AV1 is smallest but
+/// needs a newer device to decode smoothly.
+fn codec_tag(vcodec: Option<&str>) -> Option<&'static str> {
+    let codec = vcodec?.to_lowercase();
+    if codec.starts_with("avc1") || codec.starts_with("h264") {
+        Some("Compatible")
+    } else if codec.starts_with("vp9") || codec.starts_with("vp09") {
+        Some("Smaller file")
+    } else if codec.starts_with("av01") || codec.starts_with("av1") {
+        Some("Smallest file")
+    } else if codec.starts_with("hev1") || codec.starts_with("hvc1") {
+        Some("HEVC")
+    } else {
+        None
+    }
+}
+
 fn video_label(format: &RawFormat, height: u32, ext: &str) -> String {
     let mut label = format!("{height}p");
     if let Some(fps) = format.fps_rounded().filter(|fps| *fps > 30) {
         label.push_str(&format!("{fps}fps"));
     }
-    label.push_str(&format!(" ({})", ext.to_uppercase()));
+    label.push_str(&format!(" · {}", ext.to_uppercase()));
+    if let Some(tag) = codec_tag(format.vcodec.as_deref()) {
+        label.push_str(&format!(" · {tag}"));
+    }
     if let Some(size) = format.size() {
         label.push_str(&format!(" · {}", label_size(size)));
     }
@@ -199,7 +220,7 @@ fn audio_label(format: &RawFormat, ext: &str) -> String {
     if let Some(bitrate) = format.abr.or(format.tbr) {
         label.push_str(&format!(" {}kbps", bitrate.round() as u32));
     }
-    label.push_str(&format!(" ({})", ext.to_uppercase()));
+    label.push_str(&format!(" · {}", ext.to_uppercase()));
     if let Some(size) = format.size() {
         label.push_str(&format!(" · {}", label_size(size)));
     }
@@ -376,12 +397,12 @@ mod tests {
         // 1080 webm60, 1080 mp4 (H.264 kept over similar-size AV1),
         // 720 mp4, 720 webm, 144 mp4, then top-2 audio by bitrate.
         assert_eq!(ids, ["248", "137", "136", "247", "160", "251", "140"]);
-        assert_eq!(media.formats[0].label, "1080p60fps (WEBM) · 50.0 MB");
-        assert_eq!(media.formats[1].label, "1080p (MP4) · 40.0 MB");
+        assert_eq!(media.formats[0].label, "1080p60fps · WEBM · Smaller file · 50.0 MB");
+        assert_eq!(media.formats[1].label, "1080p · MP4 · Compatible · 40.0 MB");
         assert_eq!(media.formats[1].vcodec.as_deref(), Some("avc1.640028"));
         let audio = media.formats.last().expect("audio present");
         assert!(audio.is_audio_only);
-        assert_eq!(audio.label, "Audio 128kbps (M4A) · 3.8 MB");
+        assert_eq!(audio.label, "Audio 128kbps · M4A · 3.8 MB");
     }
 
     #[test]

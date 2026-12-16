@@ -1225,7 +1225,7 @@ impl Theme {
                     linear_color_stop(rgb(0xc12718), 1.),
                 );
                 WindowButtonsPalette {
-                    min_bg: blue_grad.clone(),
+                    min_bg: blue_grad,
                     min_hover: rgb(0x4b91ff),
                     min_active: rgb(0x1450c8),
                     min_border: rgb(0xffffff).alpha(0.65),
