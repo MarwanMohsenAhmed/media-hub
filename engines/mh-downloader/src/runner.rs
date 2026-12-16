@@ -6,10 +6,233 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
 use crate::types::{DownloadError, QualityPreset};
+
+/// Process-tree isolation and cleanup so cancelling or timing out a
+/// `yt-dlp` subprocess also terminates spawned children (`ffmpeg`,
+/// `deno`, or PyInstaller's inner Python process) without leaking
+/// orphans or file locks.
+pub(crate) struct ProcessTreeGuard {
+    #[cfg(unix)]
+    pgid: Option<i32>,
+    #[cfg(windows)]
+    job_handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+// SAFETY: A Windows Job Object kernel handle is thread-safe to move
+// across threads and close/terminate from another thread.
+unsafe impl Send for ProcessTreeGuard {}
+
+impl ProcessTreeGuard {
+    /// Configure `cmd` before spawning so the child can be managed
+    /// as a process tree.
+    pub(crate) fn configure(cmd: &mut Command) {
+        #[cfg(unix)]
+        cmd.process_group(0);
+        #[cfg(not(unix))]
+        let _ = cmd;
+    }
+
+    /// Attach an already-spawned child process to its tree guard.
+    pub(crate) fn attach(child: &Child) -> Self {
+        #[cfg(unix)]
+        {
+            let pgid = child
+                .id()
+                .and_then(|pid| i32::try_from(pid).ok())
+                .filter(|&pid| pid > 0);
+            Self { pgid }
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                job_handle: attach_windows_job_object(child),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    /// Terminate the entire process tree synchronously (also called
+    /// on drop if the caller is cancelled or times out).
+    pub(crate) fn terminate_tree(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            kill_unix_process_group(pgid);
+        }
+        #[cfg(windows)]
+        if !self.job_handle.is_null() {
+            terminate_and_close_windows_job(self.job_handle);
+            self.job_handle = std::ptr::null_mut();
+        }
+    }
+
+    /// Disarm cleanup after the child has exited normally.
+    pub(crate) fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+        #[cfg(windows)]
+        if !self.job_handle.is_null() {
+            close_windows_handle(self.job_handle);
+            self.job_handle = std::ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        self.terminate_tree();
+    }
+}
+
+#[cfg(unix)]
+fn kill_unix_process_group(pgid: i32) {
+    const SIGKILL: i32 = 9;
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pgid > 0 {
+        // SAFETY: Sending SIGKILL to a dedicated process group
+        // created via `process_group(0)` only targets our spawned
+        // child and its descendants.
+        unsafe {
+            let _ = kill(-pgid, SIGKILL);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_windows_job_object(child: &Child) -> *mut std::ffi::c_void {
+    use std::ffi::c_void;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(
+            lp_job_attributes: *mut c_void,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+    }
+
+    let Some(process_handle) = child.raw_handle() else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: Null attributes and null name create an anonymous job
+    // object with default security descriptor.
+    let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+    if job.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut info = JobObjectExtendedLimitInformation::default();
+    info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let info_len = std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32;
+    // SAFETY: `job` is a valid Job Object handle and `info` matches
+    // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` in size and layout.
+    let configured = unsafe {
+        SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            (&raw const info).cast::<c_void>(),
+            info_len,
+        )
+    };
+    if configured == 0 {
+        close_windows_handle(job);
+        return std::ptr::null_mut();
+    }
+    // SAFETY: Both `job` and `process_handle` are valid Win32 handles.
+    let assigned = unsafe { AssignProcessToJobObject(job, process_handle) };
+    if assigned == 0 {
+        close_windows_handle(job);
+        return std::ptr::null_mut();
+    }
+    job
+}
+
+#[cfg(windows)]
+fn terminate_and_close_windows_job(job_handle: *mut std::ffi::c_void) {
+    use std::ffi::c_void;
+    unsafe extern "system" {
+        fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+    }
+    // SAFETY: `job_handle` is a valid Job Object handle owned by this guard.
+    unsafe {
+        let _ = TerminateJobObject(job_handle, 1);
+    }
+    close_windows_handle(job_handle);
+}
+
+#[cfg(windows)]
+fn close_windows_handle(handle: *mut std::ffi::c_void) {
+    use std::ffi::c_void;
+    unsafe extern "system" {
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+    // SAFETY: `handle` is owned by this guard and closed at most once.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+}
+
+/// Kill the child process and its descendants, then reap it.
+pub(crate) async fn kill_and_reap(child: &mut Child, tree: &mut ProcessTreeGuard) {
+    tree.terminate_tree();
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
 
 /// One exact progress update from yt-dlp's progress template.
 /// `progress` is `0.0..=1.0`, or `0.0` when the total size is
@@ -21,6 +244,9 @@ pub struct ProgressTick {
     pub progress: f32,
     pub speed_bps: u64,
     pub eta_secs: Option<u64>,
+    /// Stream identity from `%(progress.filename)s` or `%(info.format_id)s`
+    /// for exact multi-stream transition detection.
+    pub stream_key: Option<String>,
 }
 
 /// How a download run ended without an error.
@@ -42,7 +268,16 @@ fn parse_bytes(field: &str) -> Option<u64> {
     parse_number(field).map(|value| value.max(0.0) as u64)
 }
 
-/// Parse one `MH_PROG|<downloaded>|<total>|<estimate>|<speed>|<eta>`
+fn parse_stream_field(field: &str) -> Option<String> {
+    let field = field.trim();
+    if field.is_empty() || field.eq_ignore_ascii_case("na") || field.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(field.to_string())
+    }
+}
+
+/// Parse one `MH_PROG|<downloaded>|<total>|<estimate>|<speed>|<eta>[|<format_id>[|<filename>]]`
 /// line. Pure and offline-testable. Tolerates `NA`, `none`, empty
 /// fields, and floating-point values; falls back to the size
 /// estimate when the exact total is missing.
@@ -60,23 +295,35 @@ pub fn parse_progress_line(line: &str) -> Option<ProgressTick> {
         Some(total) => (downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0),
         None => 0.0,
     };
+    // Prefer `progress.filename` (unique per temp stream file like
+    // `.f137.mp4` vs `.f140.m4a`) over `info.format_id` (which can
+    // stay `137+140` across both streams).
+    let stream_key = fields
+        .get(6)
+        .and_then(|value| parse_stream_field(value))
+        .or_else(|| fields.get(5).and_then(|value| parse_stream_field(value)));
     Some(ProgressTick {
         downloaded_bytes,
         total_bytes,
         progress,
         speed_bps: parse_bytes(fields[3]).unwrap_or(0),
         eta_secs: parse_number(fields[4]).map(|value| value.max(0.0) as u64),
+        stream_key,
     })
 }
 
 /// Maps per-stream yt-dlp progress onto one monotonic job
 /// progress: video 0-85%, audio 85-95%, merge 95-100%.
 /// Audio-only presets map 0-95% plus post-processing.
+///
+/// Stream transitions are detected strictly from `stream_key`
+/// (`filename` / `format_id`) so network retries that reset byte
+/// counts on the same stream never cause false progress jumps.
 #[derive(Debug, Clone)]
 pub struct UnifiedProgress {
     multi_stream: bool,
     stream: u8,
-    last_downloaded: u64,
+    first_stream_key: Option<String>,
     peak: f32,
 }
 
@@ -85,21 +332,21 @@ impl UnifiedProgress {
         Self {
             multi_stream: !preset.is_audio_only(),
             stream: 0,
-            last_downloaded: 0,
+            first_stream_key: None,
             peak: 0.0,
         }
     }
 
     pub fn map(&mut self, tick: &ProgressTick) -> f32 {
-        // A new stream restarts downloaded_bytes near zero.
         if self.multi_stream
-            && self.stream == 0
-            && self.last_downloaded > 0
-            && tick.downloaded_bytes < self.last_downloaded / 2
+            && let Some(key) = tick.stream_key.as_deref()
         {
-            self.stream = 1;
+            match self.first_stream_key.as_deref() {
+                None => self.first_stream_key = Some(key.to_string()),
+                Some(first) if first != key => self.stream = 1,
+                _ => {}
+            }
         }
-        self.last_downloaded = tick.downloaded_bytes;
         let mapped = if !self.multi_stream {
             tick.progress * 0.95
         } else if self.stream == 0 {
@@ -117,12 +364,19 @@ impl UnifiedProgress {
     }
 }
 
-/// Free-space gate: 100 MB floor, or 1.25x the known total to
-/// leave room for the FFmpeg merge.
-pub fn check_disk_space(available: u64, total_bytes: Option<u64>) -> Result<(), DownloadError> {
+/// Free-space gate: 100 MiB floor, or 2.1x the known total for
+/// multi-stream downloads (video + audio + FFmpeg merged output
+/// coexist on disk before temp cleanup) and 1.25x for audio-only.
+pub fn check_disk_space(
+    available: u64,
+    total_bytes: Option<u64>,
+    multi_stream: bool,
+) -> Result<(), DownloadError> {
+    const FLOOR: u64 = 100 * 1024 * 1024;
     let required = match total_bytes {
-        Some(total) => (total.saturating_mul(5) / 4).max(100 * 1024 * 1024),
-        None => 100 * 1024 * 1024,
+        Some(total) if multi_stream => (total.saturating_mul(21) / 10).max(FLOOR),
+        Some(total) => (total.saturating_mul(5) / 4).max(FLOOR),
+        None => FLOOR,
     };
     if available < required {
         return Err(DownloadError::InsufficientDiskSpace {
@@ -133,17 +387,22 @@ pub fn check_disk_space(available: u64, total_bytes: Option<u64>) -> Result<(), 
     Ok(())
 }
 
-fn preflight_disk(output_dir: &Path, total_bytes: Option<u64>) -> Result<(), DownloadError> {
+fn preflight_disk(
+    output_dir: &Path,
+    total_bytes: Option<u64>,
+    multi_stream: bool,
+) -> Result<(), DownloadError> {
     if let Some(available) = available_space(output_dir) {
-        check_disk_space(available, total_bytes)?;
+        check_disk_space(available, total_bytes, multi_stream)?;
     }
     Ok(())
 }
 
 /// Available bytes on the filesystem holding `path`, via the OS
-/// directly (statvfs on Unix, GetDiskFreeSpaceExW on Windows) so
-/// the engine needs no extra crate.
-#[cfg(unix)]
+/// directly (64-bit Linux `statvfs` or Windows `GetDiskFreeSpaceExW`)
+/// so the engine needs no extra crate. Other Unix platforms return
+/// `None` to avoid `struct statvfs` ABI mismatches.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn available_space(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     #[repr(C)]
@@ -180,7 +439,7 @@ fn available_space(path: &Path) -> Option<u64> {
         f_namemax: 0,
         f_spare: [0; 6],
     };
-    // SAFETY: c_path is NUL-terminated and stat is a valid out param.
+    // SAFETY: c_path is NUL-terminated and stat matches 64-bit Linux statvfs.
     if unsafe { statvfs(c_path.as_ptr(), &mut stat) } != 0 {
         return None;
     }
@@ -216,7 +475,10 @@ fn available_space(path: &Path) -> Option<u64> {
     (ok != 0).then_some(available)
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(
+    all(target_os = "linux", target_pointer_width = "64"),
+    windows
+)))]
 fn available_space(_path: &Path) -> Option<u64> {
     None
 }
@@ -254,11 +516,11 @@ fn extract_error(stderr: &str) -> String {
 ///
 /// Progress arrives through `on_progress` as exact ticks;
 /// `on_merging` fires once when FFmpeg merging or audio
-/// extraction starts. Cancelling kills the process and returns
+/// extraction starts. Cancelling kills the process tree and returns
 /// [`RunOutcome::Cancelled`], leaving the `.part` file intact so
 /// a later run resumes with `--continue`.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_ytdlp_download(
+pub async fn run_ytdlp_download<FMerging, FutMerging>(
     ytdlp_path: &Path,
     ffmpeg_path: Option<&Path>,
     deno_path: Option<&Path>,
@@ -268,13 +530,18 @@ pub async fn run_ytdlp_download(
     concurrent_fragments: u8,
     cancel: CancellationToken,
     mut on_progress: impl FnMut(ProgressTick) + Send,
-    mut on_merging: impl FnMut() + Send,
-) -> Result<RunOutcome, DownloadError> {
+    mut on_merging: FMerging,
+) -> Result<RunOutcome, DownloadError>
+where
+    FMerging: FnMut(f32) -> FutMerging + Send,
+    FutMerging: std::future::Future<Output = ()> + Send,
+{
     if url.trim().is_empty() {
         return Err(DownloadError::InvalidUrl("URL is empty".to_string()));
     }
+    let multi_stream = !preset.is_audio_only();
     tokio::fs::create_dir_all(output_dir).await?;
-    preflight_disk(output_dir, None)?;
+    preflight_disk(output_dir, None, multi_stream)?;
 
     let mut cmd = Command::new(ytdlp_path);
     cmd.args([
@@ -297,7 +564,7 @@ pub async fn run_ytdlp_download(
         "--concurrent-fragments",
         &concurrent_fragments.clamp(1, 16).to_string(),
         "--progress-template",
-        "download:MH_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
+        "download:MH_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.format_id)s|%(progress.filename)s",
         "--print",
         "after_move:MH_FILE|%(filepath)s",
         "-o",
@@ -315,7 +582,10 @@ pub async fn run_ytdlp_download(
             cmd.args(["--merge-output-format", "mp4"]);
         }
     }
-    if let Some(parent) = ffmpeg_path.and_then(|ffmpeg| ffmpeg.parent()) {
+    if let Some(parent) = ffmpeg_path
+        .and_then(|ffmpeg| ffmpeg.parent())
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         cmd.arg("--ffmpeg-location").arg(parent);
     }
     if let Some(deno) = deno_path {
@@ -327,12 +597,14 @@ pub async fn run_ytdlp_download(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    ProcessTreeGuard::configure(&mut cmd);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
     let mut child = cmd.spawn().map_err(|error| {
         DownloadError::MissingYtDlp(format!("could not run {}: {error}", ytdlp_path.display()))
     })?;
+    let mut tree = ProcessTreeGuard::attach(&child);
 
     // Drain stderr concurrently so its pipe can never deadlock the
     // download; keep only the tail for error extraction.
@@ -366,8 +638,7 @@ pub async fn run_ytdlp_download(
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_and_reap(&mut child, &mut tree).await;
                 let _ = stderr_task.await;
                 return Ok(RunOutcome::Cancelled);
             }
@@ -383,10 +654,10 @@ pub async fn run_ytdlp_download(
                         90
                     }),
             ) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                let timeout_secs = if merging_notified { 30 * 60 } else { 90 };
+                kill_and_reap(&mut child, &mut tree).await;
                 let _ = stderr_task.await;
-                return Err(DownloadError::Stalled);
+                return Err(DownloadError::Stalled { timeout_secs });
             }
             line = lines.next_line() => {
                 last_activity = tokio::time::Instant::now();
@@ -398,9 +669,11 @@ pub async fn run_ytdlp_download(
                                 && let Some(total) = tick.total_bytes
                             {
                                 disk_checked_total = true;
-                                if let Err(error) = preflight_disk(output_dir, Some(total)) {
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
+                                if let Err(error) =
+                                    preflight_disk(output_dir, Some(total), multi_stream)
+                                {
+                                    kill_and_reap(&mut child, &mut tree).await;
+                                    let _ = stderr_task.await;
                                     return Err(error);
                                 }
                             }
@@ -413,18 +686,23 @@ pub async fn run_ytdlp_download(
                             && !merging_notified
                         {
                             merging_notified = true;
-                            let _ = unified.merging();
-                            on_merging();
+                            let merge_progress = unified.merging();
+                            on_merging(merge_progress).await;
                         }
                     }
                     Ok(None) => break,
-                    Err(error) => return Err(DownloadError::Io(error)),
+                    Err(error) => {
+                        kill_and_reap(&mut child, &mut tree).await;
+                        let _ = stderr_task.await;
+                        return Err(DownloadError::Io(error));
+                    }
                 }
             }
         }
     }
 
     let status = child.wait().await?;
+    tree.disarm();
     let stderr = stderr_task.await.unwrap_or_default();
     if status.success() {
         Ok(RunOutcome::Completed { output_path })
@@ -476,5 +754,50 @@ mod tests {
             extract_error(stderr),
             "Unable to download https://example.com/v failed"
         );
+    }
+
+    #[test]
+    fn unified_progress_switches_streams_by_filename_not_byte_drop() {
+        let mut up = UnifiedProgress::new(&QualityPreset::Video1080p);
+        let t1 = parse_progress_line(
+            "MH_PROG|500|1000|1000|100|5|137+140|/tmp/vid.f137.mp4",
+        )
+        .expect("stream 0 tick 1");
+        assert_eq!(t1.stream_key.as_deref(), Some("/tmp/vid.f137.mp4"));
+        assert!((up.map(&t1) - 0.425).abs() < 0.001);
+
+        // Retry resets downloaded_bytes on the SAME filename: must NOT jump to stream 1 (0.85+).
+        let retry = parse_progress_line(
+            "MH_PROG|50|1000|1000|100|9|137+140|/tmp/vid.f137.mp4",
+        )
+        .expect("retry tick");
+        assert!((up.map(&retry) - 0.425).abs() < 0.001);
+
+        // Switching to audio filename transitions cleanly to stream 1 (0.85..=0.95).
+        let audio = parse_progress_line(
+            "MH_PROG|500|1000|1000|100|1|137+140|/tmp/vid.f140.m4a",
+        )
+        .expect("audio tick");
+        assert!((up.map(&audio) - 0.90).abs() < 0.001);
+
+        // Merging advances to 0.95.
+        assert!((up.merging() - 0.95).abs() < 0.001);
+    }
+
+    #[test]
+    fn disk_space_preflight_uses_2_1x_for_multi_stream_and_1_25x_for_audio() {
+        let one_gib = 1024 * 1024 * 1024;
+        // 1.5 GiB is enough for 1 GiB audio-only (1.25 GiB needed) but not multi-stream (2.1 GiB).
+        let available = 1536 * 1024 * 1024;
+        assert!(check_disk_space(available, Some(one_gib), false).is_ok());
+        assert!(matches!(
+            check_disk_space(available, Some(one_gib), true),
+            Err(DownloadError::InsufficientDiskSpace { .. })
+        ));
+        // 100 MiB floor still enforced for tiny or unknown totals.
+        assert!(matches!(
+            check_disk_space(50 * 1024 * 1024, None, false),
+            Err(DownloadError::InsufficientDiskSpace { .. })
+        ));
     }
 }

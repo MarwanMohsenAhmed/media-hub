@@ -10,19 +10,22 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::process::Command;
 
+use crate::runner::{ProcessTreeGuard, kill_and_reap};
 use crate::types::{DownloadError, ProbedFormat, ProbedMedia};
 
 /// Probe a URL with `yt-dlp -J`. Passes the deno runtime when
 /// available (YouTube increasingly requires a JS runtime), guards
 /// the URL behind `--`, hides the console window on Windows, and
-/// times out after 30 seconds.
+/// times out after 30 seconds (killing the full process tree on
+/// timeout).
 pub async fn probe_url(
     ytdlp_path: &Path,
     deno_path: Option<&Path>,
     url: &str,
 ) -> Result<ProbedMedia, DownloadError> {
-    if url.trim().is_empty() {
-        return Err(DownloadError::InvalidUrl("URL is empty".to_string()));
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(DownloadError::InvalidUrl(url.to_string()));
     }
     let mut cmd = Command::new(ytdlp_path);
     cmd.args([
@@ -40,24 +43,59 @@ pub async fn probe_url(
     cmd.arg("--").arg(url);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    ProcessTreeGuard::configure(&mut cmd);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
-    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
-        .await
-        .map_err(|_| {
-            DownloadError::ProcessFailed("yt-dlp probe timed out after 30 seconds".to_string())
-        })?
-        .map_err(|error| {
-            DownloadError::MissingYtDlp(format!("could not run {}: {error}", ytdlp_path.display()))
-        })?;
+    let mut child = cmd.spawn().map_err(|error| {
+        DownloadError::MissingYtDlp(format!("could not run {}: {error}", ytdlp_path.display()))
+    })?;
+    let mut tree = ProcessTreeGuard::attach(&child);
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout_pipe, &mut buf).await;
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr_pipe, &mut buf).await;
+        buf
+    });
+
+    let status = match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
+        Ok(Ok(status)) => {
+            tree.disarm();
+            status
+        }
+        Ok(Err(error)) => {
+            kill_and_reap(&mut child, &mut tree).await;
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            return Err(DownloadError::Io(error));
+        }
+        Err(_) => {
+            kill_and_reap(&mut child, &mut tree).await;
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            return Err(DownloadError::ProcessFailed(
+                "yt-dlp probe timed out after 30 seconds".to_string(),
+            ));
+        }
+    };
+
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
         return Err(DownloadError::ProcessFailed(extract_error_line(&stderr)));
     }
-    parse_probe_json(url, &output.stdout)
+    parse_probe_json(url, &stdout)
 }
 
 /// Pull the clean `ERROR:` line out of yt-dlp stderr; fall back to
@@ -142,18 +180,14 @@ fn codec_rank(vcodec: Option<&str>) -> u8 {
     }
 }
 
-/// Which of two same-(height, ext) formats to keep: highest fps,
-/// then direct HTTPS over HLS/m3u8 (whose approximate sizes are
-/// wildly inflated), then the most device-compatible codec, then
-/// largest size. Codec outranks size on purpose: at the same
-/// height, a weak device is better served by a smaller H.264 file
-/// it can hardware-decode than a larger AV1 file it cannot.
+/// Which of two same-(height, ext) formats to keep: direct HTTPS
+/// over HLS/m3u8 (whose approximate sizes are wildly inflated),
+/// then the most device-compatible codec (H.264 before HEVC before
+/// VP9 before AV1), then highest fps, then largest size. Codec
+/// outranks fps and size on purpose: at the same height, a weak
+/// device is better served by H.264 30fps it can hardware-decode
+/// than AV1 60fps it cannot.
 fn is_better(candidate: &RawFormat, current: &RawFormat) -> bool {
-    let candidate_fps = candidate.fps_rounded().unwrap_or(0);
-    let current_fps = current.fps_rounded().unwrap_or(0);
-    if candidate_fps != current_fps {
-        return candidate_fps > current_fps;
-    }
     let protocol_rank = |format: &RawFormat| match format.protocol.as_deref() {
         Some("https") | Some("http") => 2,
         Some(value) if value.contains("m3u8") => 0,
@@ -168,6 +202,11 @@ fn is_better(candidate: &RawFormat, current: &RawFormat) -> bool {
     let current_rank = codec_rank(current.vcodec.as_deref());
     if candidate_rank != current_rank {
         return candidate_rank > current_rank;
+    }
+    let candidate_fps = candidate.fps_rounded().unwrap_or(0);
+    let current_fps = current.fps_rounded().unwrap_or(0);
+    if candidate_fps != current_fps {
+        return candidate_fps > current_fps;
     }
     candidate.size().unwrap_or(0) > current.size().unwrap_or(0)
 }
@@ -417,5 +456,29 @@ mod tests {
         let stderr = "WARNING: something\nERROR: Video unavailable\nmore";
         assert_eq!(extract_error_line(stderr), "Video unavailable");
         assert_eq!(extract_error_line("plain failure"), "plain failure");
+    }
+
+    #[test]
+    fn dedup_prefers_h264_30fps_over_av1_60fps() {
+        let json = r#"{
+            "title": "Codec vs FPS",
+            "uploader": "Ch",
+            "duration": 60.0,
+            "formats": [
+                {"format_id":"399","ext":"mp4","height":1080,"fps":60,"filesize":50000000,"vcodec":"av01.0.09M.08","acodec":"none","protocol":"https"},
+                {"format_id":"137","ext":"mp4","height":1080,"fps":30,"filesize":40000000,"vcodec":"avc1.640028","acodec":"none","protocol":"https"}
+            ]
+        }"#;
+        let media = parse_probe_json("https://example.com/v", json.as_bytes()).expect("parses");
+        assert_eq!(media.formats.len(), 1);
+        assert_eq!(media.formats[0].format_id, "137");
+    }
+
+    #[tokio::test]
+    async fn probe_url_rejects_non_http_schemes() {
+        let err = probe_url(Path::new("/nonexistent/yt-dlp"), None, "file:///etc/passwd")
+            .await
+            .expect_err("file:// must be rejected");
+        assert!(matches!(err, DownloadError::InvalidUrl(_)));
     }
 }

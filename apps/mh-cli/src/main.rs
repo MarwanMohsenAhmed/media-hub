@@ -1825,7 +1825,7 @@ async fn download(url: String, preset: QualityPreset, output_dir: Option<PathBuf
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                engine.pause(&job.id).await?;
+                engine.pause_and_wait(&job.id).await?;
                 println!("\nPaused. The partial file is kept; run the same command to resume.");
                 return Ok(());
             }

@@ -35,8 +35,8 @@ pub enum DownloadError {
         available_bytes: u64,
         required_bytes: u64,
     },
-    #[error("download stalled: no activity for 90 seconds")]
-    Stalled,
+    #[error("download stalled: no activity for {timeout_secs} seconds")]
+    Stalled { timeout_secs: u64 },
 }
 
 /// Engine configuration. Tool paths are supplied by the caller
@@ -163,7 +163,13 @@ impl QualityPreset {
             QualityPreset::Video720p => capped_selector(720),
             QualityPreset::Video480p => capped_selector(480),
             QualityPreset::AudioMp3 | QualityPreset::AudioM4a => "ba[ext=m4a]/ba/b".to_string(),
-            QualityPreset::CustomFormat(id) => id.clone(),
+            QualityPreset::CustomFormat(id) => {
+                if id.contains('+') || id.contains('/') {
+                    id.clone()
+                } else {
+                    format!("{id}[acodec=none]+ba[ext=m4a]/{id}[acodec=none]+ba/{id}")
+                }
+            }
         }
     }
 }
@@ -308,6 +314,26 @@ pub struct ProbedFormat {
     pub acodec: Option<String>,
 }
 
+impl ProbedFormat {
+    /// Convert this probed format into a [`QualityPreset::CustomFormat`].
+    /// Video-only streams automatically pair with best audio so callers
+    /// never download silent video by accident.
+    pub fn to_preset(&self) -> QualityPreset {
+        let has_audio = self
+            .acodec
+            .as_deref()
+            .is_some_and(|codec| !codec.is_empty() && codec != "none");
+        if !self.is_audio_only && !has_audio {
+            QualityPreset::CustomFormat(format!(
+                "{id}+ba[ext=m4a]/{id}+ba/{id}",
+                id = self.format_id
+            ))
+        } else {
+            QualityPreset::CustomFormat(self.format_id.clone())
+        }
+    }
+}
+
 /// Metadata and formats discovered for one URL before downloading.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbedMedia {
@@ -383,6 +409,37 @@ mod tests {
             QualityPreset::CustomFormat("137+140".into()).ytdlp_format_selector(),
             "137+140"
         );
+        assert_eq!(
+            QualityPreset::CustomFormat("137".into()).ytdlp_format_selector(),
+            "137[acodec=none]+ba[ext=m4a]/137[acodec=none]+ba/137"
+        );
+        let video_only = ProbedFormat {
+            format_id: "137".into(),
+            label: "1080p".into(),
+            ext: "mp4".into(),
+            height: Some(1080),
+            fps: Some(30),
+            filesize_bytes: Some(40_000_000),
+            is_audio_only: false,
+            vcodec: Some("avc1.640028".into()),
+            acodec: Some("none".into()),
+        };
+        assert_eq!(
+            video_only.to_preset().ytdlp_format_selector(),
+            "137+ba[ext=m4a]/137+ba/137"
+        );
+        let audio_only = ProbedFormat {
+            format_id: "140".into(),
+            label: "Audio 128kbps".into(),
+            ext: "m4a".into(),
+            height: None,
+            fps: None,
+            filesize_bytes: Some(3_800_000),
+            is_audio_only: true,
+            vcodec: Some("none".into()),
+            acodec: Some("mp4a.40.2".into()),
+        };
+        assert_eq!(audio_only.to_preset(), QualityPreset::CustomFormat("140".into()));
     }
 
     #[test]
