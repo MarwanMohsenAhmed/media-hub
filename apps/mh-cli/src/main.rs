@@ -23,13 +23,61 @@ use mh_youtube::{
 
 const VALID_PRESETS: &str = "1080p, best, 720p, 480p, mp3, m4a";
 const VALID_CATEGORIES: &str = "trending, music, gaming, tech, news, sports, education";
+const VALID_TOOLS: &str = "yt-dlp, ffmpeg, deno, all";
+
+/// One or all managed tools targeted by a `tools` subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolTarget {
+    All,
+    One(ToolKind),
+}
+
+impl ToolTarget {
+    fn kinds(self) -> Vec<ToolKind> {
+        match self {
+            ToolTarget::All => vec![ToolKind::YtDlp, ToolKind::Ffmpeg, ToolKind::Deno],
+            ToolTarget::One(kind) => vec![kind],
+        }
+    }
+}
+
+/// Subcommands under `mh-cli tools`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolsAction {
+    Status,
+    Check {
+        target: ToolTarget,
+    },
+    Install {
+        target: ToolTarget,
+        force: bool,
+        dry_run: bool,
+        yes: bool,
+    },
+    Update {
+        target: ToolTarget,
+        dry_run: bool,
+        yes: bool,
+    },
+    Path {
+        tool: Option<ToolKind>,
+    },
+    Remove {
+        target: ToolTarget,
+        yes: bool,
+    },
+}
 
 /// One parsed command-line action. Pure data so parsing and
 /// smart routing are unit-testable offline.
 #[derive(Debug, Clone, PartialEq)]
 enum CliAction {
     Doctor,
-    Setup,
+    Setup {
+        dry_run: bool,
+        yes: bool,
+    },
+    Tools(ToolsAction),
     Feed(FeedCategory),
     Search(String),
     Probe(String),
@@ -67,6 +115,32 @@ fn parse_feed_category(name: &str) -> Option<FeedCategory> {
     }
 }
 
+fn parse_tool_kind(name: &str) -> Option<ToolKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "yt-dlp" | "ytdlp" => Some(ToolKind::YtDlp),
+        "ffmpeg" => Some(ToolKind::Ffmpeg),
+        "deno" => Some(ToolKind::Deno),
+        _ => None,
+    }
+}
+
+fn parse_tool_target(name: &str) -> Result<ToolTarget> {
+    if name.eq_ignore_ascii_case("all") {
+        return Ok(ToolTarget::All);
+    }
+    parse_tool_kind(name)
+        .map(ToolTarget::One)
+        .ok_or_else(|| anyhow::anyhow!("unknown tool '{name}'. Valid tools: {VALID_TOOLS}"))
+}
+
+fn tool_slug(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::YtDlp => "yt-dlp",
+        ToolKind::Ffmpeg => "ffmpeg",
+        ToolKind::Deno => "deno",
+    }
+}
+
 /// Extract `-o`/`--output <dir>` options and remaining positional
 /// tokens from a slice of download arguments.
 fn extract_download_options(args: &[String]) -> Result<(Vec<String>, Option<PathBuf>)> {
@@ -100,6 +174,137 @@ fn extract_download_options(args: &[String]) -> Result<(Vec<String>, Option<Path
     Ok((positional, output_dir))
 }
 
+fn parse_setup_args(args: &[String]) -> Result<CliAction> {
+    let mut dry_run = false;
+    let mut yes = false;
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            "-y" | "--yes" => yes = true,
+            other => bail!("unknown flag '{other}' for setup. Valid flags: --dry-run, -y/--yes"),
+        }
+    }
+    Ok(CliAction::Setup { dry_run, yes })
+}
+
+fn parse_tools_args(args: &[String]) -> Result<CliAction> {
+    let Some(sub) = args.first() else {
+        return Ok(CliAction::Help);
+    };
+    let rest = &args[1..];
+    match sub.to_ascii_lowercase().as_str() {
+        "status" => {
+            if let Some(extra) = rest.first() {
+                bail!("unexpected argument '{extra}' for tools status");
+            }
+            Ok(CliAction::Tools(ToolsAction::Status))
+        }
+        "check" => {
+            let target = match rest {
+                [] => ToolTarget::All,
+                [name] => parse_tool_target(name)?,
+                [_, extra, ..] => bail!("unexpected argument '{extra}' for tools check"),
+            };
+            Ok(CliAction::Tools(ToolsAction::Check { target }))
+        }
+        "install" => {
+            let mut target: Option<ToolTarget> = None;
+            let mut force = false;
+            let mut dry_run = false;
+            let mut yes = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--force" => force = true,
+                    "--dry-run" => dry_run = true,
+                    "-y" | "--yes" => yes = true,
+                    other if other.starts_with('-') => {
+                        bail!(
+                            "unknown flag '{other}' for tools install. Valid flags: --force, --dry-run, -y/--yes"
+                        );
+                    }
+                    other => {
+                        if target.is_some() {
+                            bail!("unexpected extra argument '{other}' for tools install");
+                        }
+                        target = Some(parse_tool_target(other)?);
+                    }
+                }
+            }
+            Ok(CliAction::Tools(ToolsAction::Install {
+                target: target.unwrap_or(ToolTarget::All),
+                force,
+                dry_run,
+                yes,
+            }))
+        }
+        "update" => {
+            let mut target: Option<ToolTarget> = None;
+            let mut dry_run = false;
+            let mut yes = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--dry-run" => dry_run = true,
+                    "-y" | "--yes" => yes = true,
+                    other if other.starts_with('-') => {
+                        bail!(
+                            "unknown flag '{other}' for tools update. Valid flags: --dry-run, -y/--yes"
+                        );
+                    }
+                    other => {
+                        if target.is_some() {
+                            bail!("unexpected extra argument '{other}' for tools update");
+                        }
+                        target = Some(parse_tool_target(other)?);
+                    }
+                }
+            }
+            Ok(CliAction::Tools(ToolsAction::Update {
+                target: target.unwrap_or(ToolTarget::All),
+                dry_run,
+                yes,
+            }))
+        }
+        "path" => match rest {
+            [] => Ok(CliAction::Tools(ToolsAction::Path { tool: None })),
+            [name] => {
+                let kind = parse_tool_kind(name).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown tool '{name}' for tools path. Valid tools: yt-dlp, ffmpeg, deno"
+                    )
+                })?;
+                Ok(CliAction::Tools(ToolsAction::Path { tool: Some(kind) }))
+            }
+            [_, extra, ..] => bail!("unexpected argument '{extra}' for tools path"),
+        },
+        "remove" => {
+            let mut target: Option<ToolTarget> = None;
+            let mut yes = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "-y" | "--yes" => yes = true,
+                    other if other.starts_with('-') => {
+                        bail!("unknown flag '{other}' for tools remove. Valid flags: -y/--yes");
+                    }
+                    other => {
+                        if target.is_some() {
+                            bail!("unexpected extra argument '{other}' for tools remove");
+                        }
+                        target = Some(parse_tool_target(other)?);
+                    }
+                }
+            }
+            let Some(target) = target else {
+                bail!("missing tool target for tools remove. Usage: mh-cli tools remove <{VALID_TOOLS}> [-y]");
+            };
+            Ok(CliAction::Tools(ToolsAction::Remove { target, yes }))
+        }
+        "help" | "--help" | "-h" => Ok(CliAction::Help),
+        other => bail!(
+            "unknown tools subcommand '{other}'. Valid subcommands: status, check, install, update, path, remove"
+        ),
+    }
+}
+
 /// Parse arguments (without the program name) into an action.
 /// Unknown first arguments are smart-routed through `mh-router`:
 /// media URLs download (with optional trailing preset and `-o`/`--output`),
@@ -110,7 +315,8 @@ fn parse_args(args: &[String]) -> Result<CliAction> {
     };
     match first.to_ascii_lowercase().as_str() {
         "doctor" => Ok(CliAction::Doctor),
-        "setup" => Ok(CliAction::Setup),
+        "setup" => parse_setup_args(&args[1..]),
+        "tools" => parse_tools_args(&args[1..]),
         "feed" => match args.get(1) {
             None => Ok(CliAction::Feed(FeedCategory::Trending)),
             Some(name) => match parse_feed_category(name) {
@@ -198,13 +404,19 @@ fn print_help() {
     println!(
         "MediaHub CLI\n\n\
          Usage:\n  \
-         mh-cli doctor                                Check yt-dlp, FFmpeg, and Deno\n  \
-         mh-cli setup                                 Install missing or outdated tools\n  \
-         mh-cli feed [category]                       trending|music|gaming|tech|news|sports|education\n  \
-         mh-cli search <query...>                     Search YouTube\n  \
-         mh-cli probe <url>                           Show downloadable formats\n  \
-         mh-cli download <url> [preset] [-o <dir>]    1080p|best|720p|480p|mp3|m4a\n  \
-         mh-cli --version | -v                        Print CLI version\n\n\
+         mh-cli doctor                                         Check yt-dlp, FFmpeg, and Deno\n  \
+         mh-cli setup [--dry-run] [-y|--yes]                   Install missing or outdated tools\n  \
+         mh-cli tools status                                   Show tool health and managed bin_dir\n  \
+         mh-cli tools check [yt-dlp|ffmpeg|deno|all]           Check for updates (read-only)\n  \
+         mh-cli tools install [tool|all] [--force] [--dry-run] [-y]\n  \
+         mh-cli tools update [tool|all] [--dry-run] [-y]       Update outdated tools\n  \
+         mh-cli tools path [yt-dlp|ffmpeg|deno]                Print bin_dir or resolved tool path\n  \
+         mh-cli tools remove <yt-dlp|ffmpeg|deno|all> [-y]     Remove managed binaries only\n  \
+         mh-cli feed [category]                                trending|music|gaming|tech|news|sports|education\n  \
+         mh-cli search <query...>                              Search YouTube\n  \
+         mh-cli probe <url>                                    Show downloadable formats\n  \
+         mh-cli download <url> [preset] [-o <dir>]             1080p|best|720p|480p|mp3|m4a\n  \
+         mh-cli --version | -v                                 Print CLI version\n\n\
          Smart routing: paste a media URL [preset] [-o <dir>] to download, or plain text to search."
     );
 }
@@ -240,7 +452,15 @@ fn format_tool_row(kind: ToolKind, info: Option<&ToolInfo>) -> String {
     )
 }
 
-fn print_snapshot(snapshot: &ToolchainSnapshot) {
+fn snapshot_info(snapshot: &ToolchainSnapshot, kind: ToolKind) -> Option<&ToolInfo> {
+    match kind {
+        ToolKind::YtDlp => snapshot.ytdlp.as_ref(),
+        ToolKind::Ffmpeg => snapshot.ffmpeg.as_ref(),
+        ToolKind::Deno => snapshot.deno.as_ref(),
+    }
+}
+
+fn print_snapshot(snapshot: &ToolchainSnapshot, bin_dir: &Path) {
     println!(
         "{:<8} {:<8} {:<24} {:<8} Path",
         "Tool", "Status", "Version", "Source"
@@ -251,64 +471,53 @@ fn print_snapshot(snapshot: &ToolchainSnapshot) {
         format_tool_row(ToolKind::Ffmpeg, snapshot.ffmpeg.as_ref())
     );
     println!("{}", format_tool_row(ToolKind::Deno, snapshot.deno.as_ref()));
+    println!("\nManaged bin: {}", bin_dir.display());
 }
 
-async fn doctor() -> Result<()> {
-    let snapshot = ToolManager::new_default().inspect_all().await;
-    print_snapshot(&snapshot);
-    if !snapshot.all_ready() {
-        println!("\nSome tools are missing or not ready. Run `mh-cli setup` to fix them.");
+fn confirm_proceed() -> Result<bool> {
+    print!("Proceed? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+enum PlanStep {
+    Install,
+    Reinstall,
+    Update { installed: String, latest: String },
+}
+
+fn format_plan_line(kind: ToolKind, step: &PlanStep) -> String {
+    match step {
+        PlanStep::Install => format!("  - {}: install", kind.display_name()),
+        PlanStep::Reinstall => format!("  - {}: reinstall managed copy (--force)", kind.display_name()),
+        PlanStep::Update { installed, latest } => {
+            format!("  - {}: update {installed} -> {latest}", kind.display_name())
+        }
     }
-    Ok(())
 }
 
-async fn setup() -> Result<()> {
-    let manager = ToolManager::new_default();
-    let snapshot = manager.inspect_all().await;
-
-    let (ytdlp_update, ffmpeg_update, deno_update) = tokio::join!(
-        async {
-            if snapshot.ytdlp.as_ref().is_some_and(ToolInfo::is_ready) {
-                manager.check_update(ToolKind::YtDlp).await.is_some()
-            } else {
-                false
-            }
-        },
-        async {
-            if snapshot.ffmpeg.as_ref().is_some_and(ToolInfo::is_ready) {
-                manager.check_update(ToolKind::Ffmpeg).await.is_some()
-            } else {
-                false
-            }
-        },
-        async {
-            if snapshot.deno.as_ref().is_some_and(ToolInfo::is_ready) {
-                manager.check_update(ToolKind::Deno).await.is_some()
-            } else {
-                false
-            }
-        },
-    );
-
-    let pending: Vec<ToolKind> = [
-        (ToolKind::YtDlp, &snapshot.ytdlp, ytdlp_update),
-        (ToolKind::Ffmpeg, &snapshot.ffmpeg, ffmpeg_update),
-        (ToolKind::Deno, &snapshot.deno, deno_update),
-    ]
-    .into_iter()
-    .filter(|(_, info, has_update)| {
-        !info.as_ref().is_some_and(ToolInfo::is_ready) || *has_update
-    })
-    .map(|(kind, _, _)| kind)
-    .collect();
-
-    if pending.is_empty() {
-        println!("All tools are already installed and up to date.");
-        print_snapshot(&snapshot);
+async fn run_tool_plan(
+    manager: &ToolManager,
+    plan: Vec<(ToolKind, PlanStep)>,
+    dry_run: bool,
+    yes: bool,
+) -> Result<()> {
+    println!("Planned actions:");
+    for (kind, step) in &plan {
+        println!("{}", format_plan_line(*kind, step));
+    }
+    if dry_run {
+        println!("Dry run: no changes made.");
+        return Ok(());
+    }
+    if !yes && !confirm_proceed()? {
+        println!("Aborted.");
         return Ok(());
     }
 
-    for kind in pending {
+    for (kind, step) in plan {
         let (sender, receiver) = async_channel::unbounded::<InstallProgress>();
         let printer = tokio::spawn(async move {
             let mut printed_any = false;
@@ -334,12 +543,17 @@ async fn setup() -> Result<()> {
             }
         });
 
-        let result = manager.ensure_tool(kind, Some(sender), true).await;
+        let result = match step {
+            PlanStep::Reinstall => manager.install_or_update(kind, Some(sender)).await,
+            PlanStep::Install | PlanStep::Update { .. } => manager
+                .ensure_tool(kind, Some(sender), true)
+                .await
+                .map(|outcome| outcome.info().clone()),
+        };
         // Always drain and finish the progress printer cleanly before
         // propagating any error so stderr never collides with `\r`.
         let _ = printer.await;
-        let outcome = result.with_context(|| format!("installing {}", kind.display_name()))?;
-        let info = outcome.info().clone();
+        let info = result.with_context(|| format!("installing {}", kind.display_name()))?;
         println!(
             "{} ready{}",
             kind.display_name(),
@@ -349,6 +563,269 @@ async fn setup() -> Result<()> {
         );
     }
     Ok(())
+}
+
+async fn check_updates_for(
+    manager: &ToolManager,
+    snapshot: &ToolchainSnapshot,
+    kinds: &[ToolKind],
+) -> Vec<(ToolKind, Option<String>)> {
+    let check_one = |kind: ToolKind| async move {
+        if snapshot_info(snapshot, kind).is_some_and(ToolInfo::is_ready) {
+            manager.check_update(kind).await
+        } else {
+            None
+        }
+    };
+    let (ytdlp, ffmpeg, deno) = tokio::join!(
+        async {
+            if kinds.contains(&ToolKind::YtDlp) {
+                check_one(ToolKind::YtDlp).await
+            } else {
+                None
+            }
+        },
+        async {
+            if kinds.contains(&ToolKind::Ffmpeg) {
+                check_one(ToolKind::Ffmpeg).await
+            } else {
+                None
+            }
+        },
+        async {
+            if kinds.contains(&ToolKind::Deno) {
+                check_one(ToolKind::Deno).await
+            } else {
+                None
+            }
+        },
+    );
+    kinds
+        .iter()
+        .copied()
+        .map(|kind| {
+            let latest = match kind {
+                ToolKind::YtDlp => ytdlp.clone(),
+                ToolKind::Ffmpeg => ffmpeg.clone(),
+                ToolKind::Deno => deno.clone(),
+            };
+            (kind, latest)
+        })
+        .collect()
+}
+
+async fn doctor() -> Result<()> {
+    let manager = ToolManager::new_default();
+    let snapshot = manager.inspect_all().await;
+    print_snapshot(&snapshot, manager.bin_dir());
+    if !snapshot.all_ready() {
+        println!("\nSome tools are missing or not ready. Run `mh-cli setup` to fix them.");
+    }
+    Ok(())
+}
+
+async fn setup(dry_run: bool, yes: bool) -> Result<()> {
+    let manager = ToolManager::new_default();
+    let snapshot = manager.inspect_all().await;
+    let kinds = ToolTarget::All.kinds();
+    let updates = check_updates_for(&manager, &snapshot, &kinds).await;
+
+    let mut plan = Vec::new();
+    for (kind, latest) in updates {
+        let info = snapshot_info(&snapshot, kind);
+        if !info.is_some_and(ToolInfo::is_ready) {
+            plan.push((kind, PlanStep::Install));
+        } else if let Some(latest) = latest {
+            let installed = info
+                .and_then(|i| i.version.clone())
+                .unwrap_or_else(|| "unknown".to_string());
+            plan.push((kind, PlanStep::Update { installed, latest }));
+        }
+    }
+
+    if plan.is_empty() {
+        println!("All tools are already installed and up to date.");
+        print_snapshot(&snapshot, manager.bin_dir());
+        return Ok(());
+    }
+
+    run_tool_plan(&manager, plan, dry_run, yes).await
+}
+
+async fn tools_check(target: ToolTarget) -> Result<()> {
+    let manager = ToolManager::new_default();
+    let snapshot = manager.inspect_all().await;
+    let kinds = target.kinds();
+    let updates = check_updates_for(&manager, &snapshot, &kinds).await;
+
+    for (kind, latest) in updates {
+        let info = snapshot_info(&snapshot, kind);
+        match info {
+            Some(info) if info.is_ready() => {
+                let installed = info.version.as_deref().unwrap_or("unknown");
+                if let Some(latest) = latest {
+                    println!(
+                        "{:<8} {installed} -> {latest} (update available)",
+                        kind.display_name()
+                    );
+                } else if kind == ToolKind::Ffmpeg {
+                    println!(
+                        "{:<8} {installed} (rolling build; up to date)",
+                        kind.display_name()
+                    );
+                } else {
+                    println!("{:<8} {installed} (up to date)", kind.display_name());
+                }
+            }
+            Some(info) => {
+                let status = match info.status {
+                    ToolStatus::Ready => "OK",
+                    ToolStatus::Missing => "MISSING",
+                    ToolStatus::Broken => "BROKEN",
+                    ToolStatus::TimedOut => "TIMEOUT",
+                };
+                println!(
+                    "{:<8} {status} (run `mh-cli tools install {}`)",
+                    kind.display_name(),
+                    tool_slug(kind)
+                );
+            }
+            None => {
+                println!(
+                    "{:<8} MISSING (run `mh-cli tools install {}`)",
+                    kind.display_name(),
+                    tool_slug(kind)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn tools_install(target: ToolTarget, force: bool, dry_run: bool, yes: bool) -> Result<()> {
+    let manager = ToolManager::new_default();
+    let snapshot = manager.inspect_all().await;
+
+    let mut plan = Vec::new();
+    for kind in target.kinds() {
+        let ready = snapshot_info(&snapshot, kind).is_some_and(ToolInfo::is_ready);
+        if force {
+            plan.push((kind, PlanStep::Reinstall));
+        } else if !ready {
+            plan.push((kind, PlanStep::Install));
+        }
+    }
+
+    if plan.is_empty() {
+        println!("Requested tool(s) are already installed. Use --force to reinstall a managed copy.");
+        return Ok(());
+    }
+
+    run_tool_plan(&manager, plan, dry_run, yes).await
+}
+
+async fn tools_update(target: ToolTarget, dry_run: bool, yes: bool) -> Result<()> {
+    let manager = ToolManager::new_default();
+    let snapshot = manager.inspect_all().await;
+    let kinds = target.kinds();
+    let updates = check_updates_for(&manager, &snapshot, &kinds).await;
+
+    let mut plan = Vec::new();
+    for (kind, latest) in updates {
+        let info = snapshot_info(&snapshot, kind);
+        if !info.is_some_and(ToolInfo::is_ready) {
+            println!(
+                "{} is not installed; run `mh-cli tools install {}` first.",
+                kind.display_name(),
+                tool_slug(kind)
+            );
+            continue;
+        }
+        if let Some(latest) = latest {
+            let installed = info
+                .and_then(|i| i.version.clone())
+                .unwrap_or_else(|| "unknown".to_string());
+            plan.push((kind, PlanStep::Update { installed, latest }));
+        }
+    }
+
+    if plan.is_empty() {
+        println!("Requested tool(s) are already up to date.");
+        return Ok(());
+    }
+
+    run_tool_plan(&manager, plan, dry_run, yes).await
+}
+
+fn tools_path(tool: Option<ToolKind>) -> Result<()> {
+    let manager = ToolManager::new_default();
+    match tool {
+        None => {
+            println!("{}", manager.bin_dir().display());
+            Ok(())
+        }
+        Some(kind) => match manager.find(kind) {
+            Some(path) => {
+                println!("{}", path.display());
+                Ok(())
+            }
+            None => bail!("{} not found", kind.display_name()),
+        },
+    }
+}
+
+async fn tools_remove(target: ToolTarget, yes: bool) -> Result<()> {
+    let manager = ToolManager::new_default();
+    let kinds = target.kinds();
+
+    println!(
+        "Planned removals (managed copies only in {}):",
+        manager.bin_dir().display()
+    );
+    for kind in &kinds {
+        if *kind == ToolKind::Ffmpeg {
+            println!("  - {} (and ffprobe)", kind.display_name());
+        } else {
+            println!("  - {}", kind.display_name());
+        }
+    }
+    if !yes && !confirm_proceed()? {
+        println!("Aborted.");
+        return Ok(());
+    }
+
+    for kind in kinds {
+        let removed = manager
+            .remove_managed(kind)
+            .await
+            .with_context(|| format!("removing managed {}", kind.display_name()))?;
+        if removed {
+            println!("Removed managed {}.", kind.display_name());
+        } else {
+            println!("{}: no managed copy found.", kind.display_name());
+        }
+    }
+    Ok(())
+}
+
+async fn run_tools(action: ToolsAction) -> Result<()> {
+    match action {
+        ToolsAction::Status => doctor().await,
+        ToolsAction::Check { target } => tools_check(target).await,
+        ToolsAction::Install {
+            target,
+            force,
+            dry_run,
+            yes,
+        } => tools_install(target, force, dry_run, yes).await,
+        ToolsAction::Update {
+            target,
+            dry_run,
+            yes,
+        } => tools_update(target, dry_run, yes).await,
+        ToolsAction::Path { tool } => tools_path(tool),
+        ToolsAction::Remove { target, yes } => tools_remove(target, yes).await,
+    }
 }
 
 fn print_videos(videos: &[VideoCard]) {
@@ -576,7 +1053,8 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match parse_args(&args) {
         Ok(CliAction::Doctor) => doctor().await,
-        Ok(CliAction::Setup) => setup().await,
+        Ok(CliAction::Setup { dry_run, yes }) => setup(dry_run, yes).await,
+        Ok(CliAction::Tools(action)) => run_tools(action).await,
         Ok(CliAction::Feed(category)) => feed(category).await,
         Ok(CliAction::Search(query)) => search(&query).await,
         Ok(CliAction::Probe(url)) => probe(&url).await,
@@ -612,7 +1090,20 @@ mod tests {
     #[test]
     fn parses_explicit_subcommands() {
         assert_eq!(parse_args(&args(&["doctor"])).unwrap(), CliAction::Doctor);
-        assert_eq!(parse_args(&args(&["setup"])).unwrap(), CliAction::Setup);
+        assert_eq!(
+            parse_args(&args(&["setup"])).unwrap(),
+            CliAction::Setup {
+                dry_run: false,
+                yes: false,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["setup", "--dry-run", "-y"])).unwrap(),
+            CliAction::Setup {
+                dry_run: true,
+                yes: true,
+            }
+        );
         assert_eq!(
             parse_args(&args(&["--version"])).unwrap(),
             CliAction::Version
@@ -654,6 +1145,114 @@ mod tests {
                 output_dir: None,
             }
         );
+    }
+
+    #[test]
+    fn parses_tools_subcommands_targets_and_flags() {
+        assert_eq!(
+            parse_args(&args(&["tools", "status"])).unwrap(),
+            CliAction::Tools(ToolsAction::Status)
+        );
+        assert_eq!(
+            parse_args(&args(&["tools", "check"])).unwrap(),
+            CliAction::Tools(ToolsAction::Check {
+                target: ToolTarget::All
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["tools", "check", "yt-dlp"])).unwrap(),
+            CliAction::Tools(ToolsAction::Check {
+                target: ToolTarget::One(ToolKind::YtDlp)
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["tools", "install"])).unwrap(),
+            CliAction::Tools(ToolsAction::Install {
+                target: ToolTarget::All,
+                force: false,
+                dry_run: false,
+                yes: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "tools",
+                "install",
+                "ffmpeg",
+                "--force",
+                "--dry-run",
+                "--yes"
+            ]))
+            .unwrap(),
+            CliAction::Tools(ToolsAction::Install {
+                target: ToolTarget::One(ToolKind::Ffmpeg),
+                force: true,
+                dry_run: true,
+                yes: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["tools", "install", "-y", "deno"])).unwrap(),
+            CliAction::Tools(ToolsAction::Install {
+                target: ToolTarget::One(ToolKind::Deno),
+                force: false,
+                dry_run: false,
+                yes: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["tools", "update", "yt-dlp", "--dry-run"])).unwrap(),
+            CliAction::Tools(ToolsAction::Update {
+                target: ToolTarget::One(ToolKind::YtDlp),
+                dry_run: true,
+                yes: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["tools", "update", "-y", "all"])).unwrap(),
+            CliAction::Tools(ToolsAction::Update {
+                target: ToolTarget::All,
+                dry_run: false,
+                yes: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["tools", "path"])).unwrap(),
+            CliAction::Tools(ToolsAction::Path { tool: None })
+        );
+        assert_eq!(
+            parse_args(&args(&["tools", "path", "ffmpeg"])).unwrap(),
+            CliAction::Tools(ToolsAction::Path {
+                tool: Some(ToolKind::Ffmpeg)
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["tools", "remove", "yt-dlp"])).unwrap(),
+            CliAction::Tools(ToolsAction::Remove {
+                target: ToolTarget::One(ToolKind::YtDlp),
+                yes: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["tools", "remove", "-y", "all"])).unwrap(),
+            CliAction::Tools(ToolsAction::Remove {
+                target: ToolTarget::All,
+                yes: true,
+            })
+        );
+        assert_eq!(parse_args(&args(&["tools"])).unwrap(), CliAction::Help);
+    }
+
+    #[test]
+    fn rejects_invalid_tools_subcommands_targets_and_flags() {
+        assert!(parse_args(&args(&["tools", "unknown"])).is_err());
+        assert!(parse_args(&args(&["tools", "check", "aria2"])).is_err());
+        assert!(parse_args(&args(&["tools", "install", "--bogus"])).is_err());
+        assert!(parse_args(&args(&["tools", "update", "--force"])).is_err());
+        assert!(parse_args(&args(&["tools", "path", "all"])).is_err());
+        assert!(parse_args(&args(&["tools", "remove"])).is_err());
+        assert!(parse_args(&args(&["tools", "remove", "--dry-run", "deno"])).is_err());
+        assert!(parse_args(&args(&["setup", "--force"])).is_err());
     }
 
     #[test]

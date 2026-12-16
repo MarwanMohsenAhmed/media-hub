@@ -66,6 +66,16 @@ impl ToolKind {
         }
     }
 
+    /// Companion executable file names managed alongside the primary
+    /// binary inside `bin_dir` (e.g. `ffprobe` for `FFmpeg`).
+    fn managed_companion_names(self) -> &'static [&'static str] {
+        match (self, cfg!(windows)) {
+            (ToolKind::Ffmpeg, true) => &["ffprobe.exe"],
+            (ToolKind::Ffmpeg, false) => &["ffprobe"],
+            _ => &[],
+        }
+    }
+
     /// One plain sentence explaining the tool to a normal user.
     pub fn purpose(self) -> &'static str {
         match self {
@@ -280,6 +290,29 @@ impl ToolManager {
             .finish(format!("{} is ready", kind.display_name()))
             .await;
         Ok(info)
+    }
+
+    /// Remove the MediaHub-managed copy of `kind` (and any managed
+    /// companion binaries such as `ffprobe` for `FFmpeg`) from
+    /// `bin_dir`. Never touches system `PATH` binaries. Returns
+    /// `Ok(true)` if at least one managed file was removed, or
+    /// `Ok(false)` if no managed copy existed in `bin_dir`.
+    pub async fn remove_managed(&self, kind: ToolKind) -> Result<bool, ToolError> {
+        let _guard = self.install_locks.lock_for(kind).await;
+        let mut removed_any = false;
+
+        for name in std::iter::once(kind.executable_name())
+            .chain(kind.managed_companion_names().iter().copied())
+        {
+            let path = self.bin_dir.join(name);
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => removed_any = true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(ToolError::Io(error)),
+            }
+        }
+
+        Ok(removed_any)
     }
 
     /// Latest available version when the installed copy is
@@ -575,6 +608,42 @@ mod tests {
         assert!(!info.is_ready());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_managed_deletes_only_managed_binaries_and_ffprobe() {
+        let root = std::env::temp_dir().join(format!("mh-tools-remove-{}", std::process::id()));
+        let bin_dir = root.join("bin");
+        let system_dir = root.join("system");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&system_dir).unwrap();
+
+        let managed_ffmpeg = bin_dir.join(ToolKind::Ffmpeg.executable_name());
+        let managed_ffprobe = bin_dir.join(if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        });
+        let system_ffmpeg = system_dir.join(ToolKind::Ffmpeg.executable_name());
+
+        write_fake_exe(&managed_ffmpeg);
+        write_fake_exe(&managed_ffprobe);
+        write_fake_exe(&system_ffmpeg);
+
+        let manager = ToolManager::with_bin_dir(bin_dir.clone());
+
+        // First removal deletes managed ffmpeg + ffprobe and returns true.
+        assert!(manager.remove_managed(ToolKind::Ffmpeg).await.unwrap());
+        assert!(!managed_ffmpeg.exists());
+        assert!(!managed_ffprobe.exists());
+        // System binary outside bin_dir is never touched.
+        assert!(system_ffmpeg.exists());
+
+        // Second removal finds nothing in bin_dir and returns false.
+        assert!(!manager.remove_managed(ToolKind::Ffmpeg).await.unwrap());
+        assert!(!manager.remove_managed(ToolKind::YtDlp).await.unwrap());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
