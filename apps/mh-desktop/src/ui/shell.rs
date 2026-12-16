@@ -22,6 +22,10 @@ use crate::theme::{
     SidebarStyle, TEXT_BASE, Theme, ThemeMode, TopbarTheme, WindowButtonsStyle,
 };
 use crate::thumb_cache::ThumbCacheEntity;
+use crate::ui::components::ios_button::{
+    HOVER_BOUNCE, HOVER_DURATION, PRESS_BOUNCE, PRESS_DURATION, RELEASE_BOUNCE, RELEASE_DURATION,
+    Spring1D,
+};
 use crate::ui::components::sidebar::render_sidebar;
 use crate::ui::components::topbar::render_topbar;
 use crate::ui::icons::{Icon, icon};
@@ -181,6 +185,18 @@ impl AppShell {
                     shell.state.sidebar_opacity_spring.step(dt);
                     shell.state.switch_check_updates_spring.step(dt);
                     shell.state.switch_auto_ytdlp_spring.step(dt);
+                    shell.state.customize_spring.step(dt);
+                    shell.state.seg_theme_spring.step(dt);
+                    shell.state.seg_lang_spring.step(dt);
+                    shell.state.seg_concurrent_spring.step(dt);
+                    shell.state.button_springs.retain(|_, spring| {
+                        spring.step(dt);
+                        !(spring.is_settled() && spring.target == 0.0)
+                    });
+                    shell.state.hover_springs.retain(|_, spring| {
+                        spring.step(dt);
+                        !(spring.is_settled() && spring.target == 0.0)
+                    });
                     keep_going = shell.state.has_active_spring_anims();
                     if !keep_going {
                         shell.spring_ticker_running = false;
@@ -711,6 +727,10 @@ impl AppShell {
 
     pub fn set_theme_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
         self.state.settings.dark_mode = dark;
+        self.state
+            .seg_theme_spring
+            .set_target(if dark { 0.0 } else { 1.0 });
+        self.ensure_spring_ticker(cx);
         Theme::set_mode(
             if dark {
                 ThemeMode::Dark
@@ -797,11 +817,75 @@ impl AppShell {
 
     pub fn toggle_appearance_customize(&mut self, cx: &mut Context<Self>) {
         self.state.appearance_customize_expanded = !self.state.appearance_customize_expanded;
+        let target = if self.state.appearance_customize_expanded {
+            1.0
+        } else {
+            0.0
+        };
+        self.state.customize_spring.set_target(target);
+        self.ensure_spring_ticker(cx);
         cx.notify();
+    }
+
+    pub fn spring_press(&mut self, id: &str, cx: &mut Context<Self>) {
+        let entry = self
+            .state
+            .button_springs
+            .entry(id.to_string())
+            .or_insert_with(|| Spring1D::new(0.0, PRESS_DURATION, PRESS_BOUNCE));
+        entry.duration = PRESS_DURATION;
+        entry.bounce = PRESS_BOUNCE;
+        entry.set_target(1.0);
+        self.ensure_spring_ticker(cx);
+        cx.notify();
+    }
+
+    pub fn spring_release(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(entry) = self.state.button_springs.get_mut(id) {
+            entry.duration = RELEASE_DURATION;
+            entry.bounce = RELEASE_BOUNCE;
+            entry.set_target(0.0);
+            self.ensure_spring_ticker(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn button_press_t(&self, id: &str) -> f32 {
+        self.state
+            .button_springs
+            .get(id)
+            .map(|s| s.value)
+            .unwrap_or(0.0)
+    }
+
+    pub fn spring_hover(&mut self, id: &str, hovered: bool, cx: &mut Context<Self>) {
+        let target = if hovered { 1.0 } else { 0.0 };
+        let entry = self
+            .state
+            .hover_springs
+            .entry(id.to_string())
+            .or_insert_with(|| Spring1D::new(0.0, HOVER_DURATION, HOVER_BOUNCE));
+        if (entry.target - target).abs() > 1e-4 {
+            entry.set_target(target);
+            self.ensure_spring_ticker(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn button_hover_t(&self, id: &str) -> f32 {
+        self.state
+            .hover_springs
+            .get(id)
+            .map(|s| s.value)
+            .unwrap_or(0.0)
     }
 
     pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.state.settings.language_code = language.code().to_string();
+        self.state
+            .seg_lang_spring
+            .set_target(if language == Language::Ar { 1.0 } else { 0.0 });
+        self.ensure_spring_ticker(cx);
         let strings = Strings::for_language(language);
         let placeholder = strings.omnibar_placeholder;
         cx.set_global(strings);
@@ -820,6 +904,9 @@ impl AppShell {
 
     pub fn set_max_concurrent(&mut self, count: u8, cx: &mut Context<Self>) {
         self.state.settings.max_concurrent_downloads = count;
+        let idx = count.saturating_sub(1).min(4) as f32;
+        self.state.seg_concurrent_spring.set_target(idx);
+        self.ensure_spring_ticker(cx);
         let downloader = Engines::global(cx).downloader.clone();
         let dir = self.state.settings.download_dir.clone();
         TokioBridge::spawn_detached(cx, async move {

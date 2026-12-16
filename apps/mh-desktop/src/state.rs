@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::theme::{
     CanvasTheme, LogoStyle, ShellThemePreset, SidebarStyle, TopbarTheme, WindowButtonsStyle,
 };
-use crate::ui::components::ios_button::Spring1D;
+use crate::ui::components::ios_button::{
+    DISCLOSURE_BOUNCE, DISCLOSURE_DURATION, SEGMENT_BOUNCE, SEGMENT_DURATION, Spring1D,
+};
 use mh_downloader::types::{DownloadJob, JobStatus, ProbedMedia, QualityPreset};
 use mh_storage::types::{StoredDownload, StoredHistoryItem, StoredSettings, StoredSubscription};
 use mh_tools::{InstallProgress, ToolKind, ToolchainSnapshot};
@@ -138,6 +140,12 @@ pub struct UiState {
     pub skeleton_pulse: bool,
     pub thumb_cache_bytes: u64,
     pub appearance_customize_expanded: bool,
+    pub customize_spring: Spring1D,
+    pub button_springs: HashMap<String, Spring1D>,
+    pub hover_springs: HashMap<String, Spring1D>,
+    pub seg_theme_spring: Spring1D,
+    pub seg_lang_spring: Spring1D,
+    pub seg_concurrent_spring: Spring1D,
 }
 
 impl UiState {
@@ -165,6 +173,13 @@ impl UiState {
             WindowButtonsStyle::from_key(&bundle.settings.window_buttons_style),
         )
         .is_none();
+        let seg_theme_init = if bundle.settings.dark_mode { 0.0 } else { 1.0 };
+        let seg_lang_init = if bundle.settings.language_code == "ar" {
+            1.0
+        } else {
+            0.0
+        };
+        let seg_conc_init = bundle.settings.max_concurrent_downloads.saturating_sub(1).min(4) as f32;
         Self {
             route: Route::Home,
             sidebar_collapsed: false,
@@ -208,6 +223,16 @@ impl UiState {
             skeleton_pulse: false,
             thumb_cache_bytes: 0,
             appearance_customize_expanded: is_custom_theme,
+            customize_spring: Spring1D::new(
+                if is_custom_theme { 1.0 } else { 0.0 },
+                DISCLOSURE_DURATION,
+                DISCLOSURE_BOUNCE,
+            ),
+            button_springs: HashMap::new(),
+            hover_springs: HashMap::new(),
+            seg_theme_spring: Spring1D::new(seg_theme_init, SEGMENT_DURATION, SEGMENT_BOUNCE),
+            seg_lang_spring: Spring1D::new(seg_lang_init, SEGMENT_DURATION, SEGMENT_BOUNCE),
+            seg_concurrent_spring: Spring1D::new(seg_conc_init, SEGMENT_DURATION, SEGMENT_BOUNCE),
         }
     }
 
@@ -235,6 +260,12 @@ impl UiState {
             || !self.sidebar_opacity_spring.is_settled()
             || !self.switch_check_updates_spring.is_settled()
             || !self.switch_auto_ytdlp_spring.is_settled()
+            || !self.customize_spring.is_settled()
+            || !self.seg_theme_spring.is_settled()
+            || !self.seg_lang_spring.is_settled()
+            || !self.seg_concurrent_spring.is_settled()
+            || self.button_springs.values().any(|s| !s.is_settled())
+            || self.hover_springs.values().any(|s| !s.is_settled())
     }
 
     pub fn active_download_count(&self) -> usize {

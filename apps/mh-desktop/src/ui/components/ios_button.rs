@@ -3,9 +3,24 @@
 //! oscillator spring physics (`Spring1D`).
 //! Uses semantic theme tokens only (zero rgb/rgba literals).
 
-use gpui::{BoxShadow, Div, ElementId, FontWeight, Stateful, div, point, prelude::*, px};
+use gpui::{
+    AnyElement, BoxShadow, Div, ElementId, FontWeight, Rgba, Stateful, div, point, prelude::*, px,
+};
 
-use crate::theme::{RADIUS_SM, SP_MD, SP_SM, SP_XS, TEXT_BASE, TEXT_SM, Theme};
+use crate::theme::{RADIUS_MD, RADIUS_SM, SP_MD, SP_SM, SP_XS, TEXT_BASE, TEXT_SM, TEXT_XS, Theme};
+use crate::ui::icons::{Icon, icon};
+
+/// Asymmetric iOS Secondary / Tinted Pill spring parameters (WWDC23).
+pub const PRESS_DURATION: f32 = 0.14;
+pub const PRESS_BOUNCE: f32 = 0.0;
+pub const RELEASE_DURATION: f32 = 0.34;
+pub const RELEASE_BOUNCE: f32 = 0.22;
+pub const HOVER_DURATION: f32 = 0.16;
+pub const HOVER_BOUNCE: f32 = 0.0;
+pub const SEGMENT_DURATION: f32 = 0.34;
+pub const SEGMENT_BOUNCE: f32 = 0.18;
+pub const DISCLOSURE_DURATION: f32 = 0.34;
+pub const DISCLOSURE_BOUNCE: f32 = 0.16;
 
 /// Frame-rate-independent analytical closed-form damped harmonic
 /// oscillator following Apple's WWDC23 `(duration, bounce)` spring model:
@@ -105,6 +120,16 @@ impl Spring1D {
     }
 }
 
+fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
 fn soft_elevation(theme: Theme) -> Vec<BoxShadow> {
     vec![BoxShadow {
         color: theme.background.alpha(0.32).into(),
@@ -113,6 +138,85 @@ fn soft_elevation(theme: Theme) -> Vec<BoxShadow> {
         spread_radius: px(0.),
         inset: false,
     }]
+}
+
+fn spring_elevation(theme: Theme, lift_t: f32) -> Vec<BoxShadow> {
+    let t = lift_t.clamp(0.0, 1.0);
+    if t <= 0.02 {
+        return Vec::new();
+    }
+    vec![BoxShadow {
+        color: theme.background.alpha(0.36 * t).into(),
+        offset: point(px(0.), px(1.5 + 3.0 * t)),
+        blur_radius: px(4.0 + 6.0 * t),
+        spread_radius: px(0.),
+        inset: false,
+    }]
+}
+
+/// Spring-animated iOS pill button with smooth hover lift/glow and
+/// asymmetric press/release tactile sink (`hover_t`, `press_t` in `0.0..=1.0`).
+pub fn ios_spring_pill(
+    id: impl Into<ElementId>,
+    label: String,
+    primary: bool,
+    busy: bool,
+    hover_t: f32,
+    press_t: f32,
+    theme: Theme,
+) -> Stateful<Div> {
+    let h = if busy { 0.0 } else { hover_t.clamp(0.0, 1.0) };
+    let p = if busy { 0.0 } else { press_t.clamp(0.0, 1.0) };
+    let (base_bg, hover_bg, base_border, hover_border, fg) = if primary {
+        (
+            theme.primary,
+            theme.primary_hover,
+            theme.primary,
+            theme.primary_hover,
+            theme.on_primary,
+        )
+    } else {
+        (
+            theme.card,
+            theme.card_hover,
+            theme.border,
+            theme.text_muted,
+            theme.text_primary,
+        )
+    };
+    let bg = lerp_rgba(base_bg, hover_bg, h);
+    let border = lerp_rgba(base_border, hover_border, h);
+    let elev = if primary {
+        (1.0 - 0.85 * p) * (0.6 + 0.4 * h)
+    } else {
+        h * (1.0 - p) * 0.75
+    };
+
+    div()
+        .id(id)
+        .when(busy, |el| el.opacity(0.62).cursor_default())
+        .when(!busy, |el| el.cursor_pointer())
+        .child(
+            div()
+                .relative()
+                .top(px(-1.5 * h + 3.0 * p))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(SP_XS))
+                .px(px(SP_MD))
+                .py(px(SP_SM))
+                .rounded(px(999.))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_size(px(TEXT_SM))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .opacity(1.0 - 0.16 * p)
+                .shadow(spring_elevation(theme, elev))
+                .child(label),
+        )
 }
 
 /// iOS-style pill button with stationary hit-test geometry (no edge
@@ -252,46 +356,253 @@ pub fn ios_switch(
         )
 }
 
-/// Recessed iOS segmented-control pill track.
-pub fn ios_segmented_track(theme: Theme) -> Div {
+/// Recessed iOS segmented-control pill track with an underdamped
+/// `Spring1D` sliding active pill indicator.
+pub fn ios_sliding_segmented_track(
+    anim_index: f32,
+    count: usize,
+    seg_w: f32,
+    theme: Theme,
+) -> Div {
+    let max_left = 3.0 + (count.saturating_sub(1) as f32) * seg_w + 1.5;
+    let pill_left = (3.0 + anim_index * seg_w).clamp(1.5, max_left);
     div()
+        .relative()
         .flex()
         .items_center()
-        .gap(px(3.))
         .p(px(3.))
         .rounded(px(999.))
         .bg(theme.surface)
         .border_1()
         .border_color(theme.border)
+        .child(
+            div()
+                .absolute()
+                .top(px(3.))
+                .left(px(pill_left))
+                .w(px(seg_w))
+                .h(px(30.))
+                .rounded(px(999.))
+                .bg(theme.primary)
+                .shadow(soft_elevation(theme)),
+        )
 }
 
-/// Individual segment inside an `ios_segmented_track`.
-pub fn ios_segment(
+/// Individual segment inside `ios_sliding_segmented_track` whose text
+/// color crossfades smoothly with the sliding pill position and hover state.
+pub fn ios_sliding_segment(
     id: impl Into<ElementId>,
     label: impl Into<gpui::SharedString>,
-    selected: bool,
+    index: usize,
+    anim_index: f32,
+    seg_w: f32,
+    hover_t: f32,
     theme: Theme,
 ) -> Stateful<Div> {
+    let dist = (anim_index - index as f32).abs();
+    let active_t = (1.0 - dist).clamp(0.0, 1.0);
+    let h = hover_t.clamp(0.0, 1.0);
+    let inactive_fg = lerp_rgba(theme.text_secondary, theme.text_primary, h);
+    let fg = lerp_rgba(inactive_fg, theme.on_primary, active_t);
+
     div()
         .id(id)
-        .px(px(SP_MD))
-        .py(px(6.))
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(seg_w))
+        .h(px(30.))
         .rounded(px(999.))
         .text_size(px(TEXT_SM))
         .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
         .cursor_pointer()
-        .when(selected, |el| {
-            el.bg(theme.primary)
-                .text_color(theme.on_primary)
-                .shadow(soft_elevation(theme))
-                .hover(move |s| s.bg(theme.primary_hover))
+        .when(active_t < 0.5 && h > 0.02, |el| {
+            el.bg(theme.card_hover.alpha(0.55 * h))
         })
-        .when(!selected, |el| {
-            el.text_color(theme.text_secondary)
-                .hover(move |s| s.bg(theme.card_hover).text_color(theme.text_primary))
-        })
-        .active(|s| s.opacity(0.75).shadow_none())
+        .active(|s| s.opacity(0.76))
         .child(label.into())
+}
+
+/// iOS-tactile selection pill with stationary hit-test geometry, smooth
+/// `Spring1D` hover lift/glow, and asymmetric press/release depression.
+pub fn ios_selection_pill(
+    id: impl Into<ElementId>,
+    label: impl Into<gpui::SharedString>,
+    selected: bool,
+    swatch: Option<AnyElement>,
+    hover_t: f32,
+    press_t: f32,
+    theme: Theme,
+) -> Stateful<Div> {
+    let h = hover_t.clamp(0.0, 1.0);
+    let p = press_t.clamp(0.0, 1.0);
+    let (base_bg, hover_bg, base_border, hover_border) = if selected {
+        (
+            theme.primary.alpha(0.15),
+            theme.primary.alpha(0.24),
+            theme.primary,
+            theme.primary_hover,
+        )
+    } else {
+        (theme.card, theme.card_hover, theme.border, theme.text_muted)
+    };
+    let bg = lerp_rgba(base_bg, hover_bg, h);
+    let border = lerp_rgba(base_border, hover_border, h);
+    let elev = if selected {
+        (1.0 - 0.9 * p) * (0.55 + 0.45 * h)
+    } else {
+        h * (1.0 - p) * 0.7
+    };
+
+    let mut inner = div()
+        .relative()
+        .top(px(-1.5 * h + 3.0 * p))
+        .flex()
+        .items_center()
+        .gap(px(SP_SM))
+        .px(px(SP_MD))
+        .py(px(SP_SM))
+        .rounded(px(999.))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .opacity(1.0 - 0.16 * p)
+        .shadow(spring_elevation(theme, elev));
+    if let Some(swatch) = swatch {
+        inner = inner.child(swatch);
+    }
+    inner = inner.child(
+        div()
+            .text_size(px(TEXT_SM))
+            .font_weight(if selected {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(theme.text_primary)
+            .child(label.into()),
+    );
+
+    div().id(id).cursor_pointer().child(inner)
+}
+
+/// iOS-tactile disclosure toggle button with stationary hit bounds,
+/// smooth hover lift, and spring press depression.
+pub fn ios_disclosure_button(
+    id: impl Into<ElementId>,
+    expanded: bool,
+    label: &'static str,
+    badge: Option<&'static str>,
+    hover_t: f32,
+    press_t: f32,
+    theme: Theme,
+) -> Stateful<Div> {
+    let h = hover_t.clamp(0.0, 1.0);
+    let p = press_t.clamp(0.0, 1.0);
+    let bg = lerp_rgba(theme.card, theme.card_hover, h);
+    let border = lerp_rgba(theme.border, theme.text_muted, h);
+    let elev = h * (1.0 - p) * 0.7;
+
+    div().id(id).cursor_pointer().child(
+        div()
+            .relative()
+            .top(px(-1.5 * h + 3.0 * p))
+            .flex()
+            .items_center()
+            .gap(px(SP_SM))
+            .px(px(SP_MD))
+            .py(px(SP_SM))
+            .rounded(px(RADIUS_SM))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .opacity(1.0 - 0.16 * p)
+            .shadow(spring_elevation(theme, elev))
+            .child(icon(
+                if expanded {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                15.,
+                theme.text_primary,
+            ))
+            .child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(label),
+            )
+            .when_some(badge, |el, badge_text| {
+                el.child(
+                    div()
+                        .px(px(SP_SM))
+                        .py(px(2.))
+                        .rounded(px(999.))
+                        .bg(theme.primary.alpha(0.18))
+                        .text_size(px(TEXT_XS))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.primary)
+                        .child(badge_text),
+                )
+            }),
+    )
+}
+
+/// iOS-tactile theme preset preview card with stationary hit bounds,
+/// smooth hover lift/elevation, and inward spring press compression.
+pub fn ios_preset_card(
+    id: impl Into<ElementId>,
+    selected: bool,
+    hover_t: f32,
+    press_t: f32,
+    theme: Theme,
+    preview: AnyElement,
+    footer: AnyElement,
+) -> Stateful<Div> {
+    let h = hover_t.clamp(0.0, 1.0);
+    let p = press_t.clamp(0.0, 1.0);
+    let (base_bg, hover_bg, base_border, hover_border) = if selected {
+        (
+            theme.primary.alpha(0.13),
+            theme.primary.alpha(0.21),
+            theme.primary,
+            theme.primary_hover,
+        )
+    } else {
+        (theme.card, theme.card_hover, theme.border, theme.text_muted)
+    };
+    let bg = lerp_rgba(base_bg, hover_bg, h);
+    let border = lerp_rgba(base_border, hover_border, h);
+    let elev = if selected {
+        (1.0 - 0.9 * p) * (0.65 + 0.35 * h)
+    } else {
+        h * (1.0 - p) * 0.85
+    };
+    let inset = 2.0 * p;
+
+    div().id(id).w(px(154.)).cursor_pointer().child(
+        div()
+            .relative()
+            .top(px(-2.0 * h + 3.0 * p))
+            .mx(px(inset))
+            .my(px(inset * 0.6))
+            .flex()
+            .flex_col()
+            .gap(px(SP_SM))
+            .p(px(SP_SM))
+            .rounded(px(RADIUS_MD))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .opacity(1.0 - 0.14 * p)
+            .shadow(spring_elevation(theme, elev))
+            .child(preview)
+            .child(footer),
+    )
 }
 
 #[cfg(test)]

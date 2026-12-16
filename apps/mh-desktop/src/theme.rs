@@ -503,6 +503,38 @@ pub struct TopbarPalette {
     pub search_radius: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct LogoPalette {
+    pub bg: Background,
+    pub border: Rgba,
+    pub fg: Rgba,
+    pub shadow: Rgba,
+    pub tile_tl: Rgba,
+    pub tile_tr: Rgba,
+    pub tile_bl: Rgba,
+    pub tile_br: Rgba,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WindowButtonsPalette {
+    pub min_bg: Background,
+    pub min_hover: Rgba,
+    pub min_active: Rgba,
+    pub min_border: Rgba,
+    pub min_fg: Rgba,
+    pub max_bg: Background,
+    pub max_hover: Rgba,
+    pub max_active: Rgba,
+    pub max_border: Rgba,
+    pub max_fg: Rgba,
+    pub close_bg: Background,
+    pub close_hover: Rgba,
+    pub close_active: Rgba,
+    pub close_border: Rgba,
+    pub close_fg: Rgba,
+    pub traffic_border: Rgba,
+}
+
 /// One complete palette. YouTube-authentic neutral surfaces paired
 /// with MediaHub's coral + amber brand identity.
 #[derive(Debug, Clone, Copy)]
@@ -1012,6 +1044,269 @@ impl Theme {
         cx.set_global(Self::from_parts(
             mode, canvas, topbar, logo, sidebar, buttons,
         ));
+    }
+
+    pub fn logo_palette(&self) -> LogoPalette {
+        let tb = self.topbar_palette();
+        match self.logo_style {
+            LogoStyle::Default => LogoPalette {
+                bg: tb.brand_bg,
+                border: self.border,
+                fg: tb.brand_fg,
+                shadow: self.primary.alpha(0.3),
+                tile_tl: self.primary,
+                tile_tr: self.accent_end,
+                tile_bl: self.accent,
+                tile_br: self.primary,
+            },
+            LogoStyle::MacOS => LogoPalette {
+                bg: linear_gradient(
+                    135.,
+                    linear_color_stop(rgb(0x0a84ff), 0.),
+                    linear_color_stop(rgb(0x5e5ce6), 1.),
+                ),
+                border: rgb(0xffffff).alpha(0.28),
+                fg: rgb(0xffffff),
+                shadow: rgb(0x0a84ff).alpha(0.35),
+                tile_tl: rgb(0x0a84ff),
+                tile_tr: rgb(0x5e5ce6),
+                tile_bl: rgb(0x5e5ce6),
+                tile_br: rgb(0x0a84ff),
+            },
+            LogoStyle::ClassicMac => LogoPalette {
+                bg: linear_gradient(
+                    180.,
+                    linear_color_stop(rgb(0x7ac7ff), 0.),
+                    linear_color_stop(rgb(0x1b6be6), 1.),
+                ),
+                border: rgb(0x164e9e),
+                fg: rgb(0xffffff),
+                shadow: rgb(0x1b6be6).alpha(0.3),
+                tile_tl: rgb(0x7ac7ff),
+                tile_tr: rgb(0x1b6be6),
+                tile_bl: rgb(0x1b6be6),
+                tile_br: rgb(0x7ac7ff),
+            },
+            LogoStyle::Win11 => LogoPalette {
+                bg: tb.control_bg.into(),
+                border: tb.border,
+                fg: tb.text_primary,
+                shadow: self.background.alpha(0.2),
+                tile_tl: rgb(0x0078d4),
+                tile_tr: rgb(0x60cdff),
+                tile_bl: rgb(0x60cdff),
+                tile_br: rgb(0x0078d4),
+            },
+            LogoStyle::WinXP => LogoPalette {
+                bg: linear_gradient(
+                    180.,
+                    linear_color_stop(rgb(0xffffff).alpha(0.22), 0.),
+                    linear_color_stop(rgb(0x000000).alpha(0.18), 1.),
+                ),
+                border: rgb(0xffffff).alpha(0.45),
+                fg: rgb(0xffffff),
+                shadow: self.background.alpha(0.25),
+                tile_tl: rgb(0xf25022),
+                tile_tr: rgb(0x7fba00),
+                tile_bl: rgb(0x00a4ef),
+                tile_br: rgb(0xffb900),
+            },
+            LogoStyle::Win98 => LogoPalette {
+                bg: rgb(0xc0c0c0).into(),
+                border: rgb(0xffffff),
+                fg: rgb(0x111111),
+                shadow: self.background.alpha(0.2),
+                tile_tl: rgb(0xe83b28),
+                tile_tr: rgb(0x63b81e),
+                tile_bl: rgb(0x0088d1),
+                tile_br: rgb(0xf5b400),
+            },
+            LogoStyle::Ubuntu => LogoPalette {
+                bg: rgb(0xe95420).into(),
+                border: rgb(0xffffff).alpha(0.35),
+                fg: rgb(0xffffff),
+                shadow: rgb(0xe95420).alpha(0.3),
+                tile_tl: rgb(0xe95420),
+                tile_tr: rgb(0xf26e41),
+                tile_bl: rgb(0x77216f),
+                tile_br: rgb(0xe95420),
+            },
+            LogoStyle::Minimal => LogoPalette {
+                bg: tb.control_bg.alpha(0.).into(),
+                border: tb.text_primary.alpha(0.65),
+                fg: tb.text_primary,
+                shadow: self.background.alpha(0.),
+                tile_tl: tb.text_primary,
+                tile_tr: tb.text_primary,
+                tile_bl: tb.text_primary,
+                tile_br: tb.text_primary,
+            },
+        }
+    }
+
+    pub fn window_buttons_palette(&self, is_window_active: bool) -> WindowButtonsPalette {
+        self.window_buttons_palette_for(self.window_buttons, is_window_active)
+    }
+
+    pub fn window_buttons_palette_for(
+        &self,
+        style: WindowButtonsStyle,
+        is_window_active: bool,
+    ) -> WindowButtonsPalette {
+        let tb = self.topbar_palette();
+        match style {
+            WindowButtonsStyle::MacOS | WindowButtonsStyle::ClassicMac => {
+                let is_classic = style == WindowButtonsStyle::ClassicMac;
+                let inactive_dot = if self.mode == ThemeMode::Dark {
+                    rgb(0x4a4a4e)
+                } else {
+                    rgb(0xc8c8cc)
+                };
+                let (close_bg, min_bg, max_bg): (Background, Background, Background) =
+                    if !is_window_active {
+                        (
+                            inactive_dot.into(),
+                            inactive_dot.into(),
+                            inactive_dot.into(),
+                        )
+                    } else if is_classic {
+                        (
+                            linear_gradient(
+                                180.,
+                                linear_color_stop(rgb(0xff8a80), 0.),
+                                linear_color_stop(rgb(0xe0342b), 1.),
+                            ),
+                            linear_gradient(
+                                180.,
+                                linear_color_stop(rgb(0xffe082), 0.),
+                                linear_color_stop(rgb(0xe59c12), 1.),
+                            ),
+                            linear_gradient(
+                                180.,
+                                linear_color_stop(rgb(0x7ee88e), 0.),
+                                linear_color_stop(rgb(0x1ea836), 1.),
+                            ),
+                        )
+                    } else {
+                        (
+                            rgb(0xff5f57).into(),
+                            rgb(0xfebc2e).into(),
+                            rgb(0x28c840).into(),
+                        )
+                    };
+                WindowButtonsPalette {
+                    min_bg,
+                    min_hover: rgb(0xfebc2e),
+                    min_active: rgb(0xe59c12),
+                    min_border: rgb(0x000000).alpha(0.22),
+                    min_fg: rgb(0x5c3c00),
+                    max_bg,
+                    max_hover: rgb(0x28c840),
+                    max_active: rgb(0x1ea836),
+                    max_border: rgb(0x000000).alpha(0.22),
+                    max_fg: rgb(0x004d0e),
+                    close_bg,
+                    close_hover: rgb(0xff5f57),
+                    close_active: rgb(0xe0342b),
+                    close_border: rgb(0x000000).alpha(0.22),
+                    close_fg: rgb(0x4d0000),
+                    traffic_border: rgb(0x000000).alpha(0.22),
+                }
+            }
+            WindowButtonsStyle::WinXP => {
+                let blue_grad = linear_gradient(
+                    180.,
+                    linear_color_stop(rgb(0x4b91ff), 0.),
+                    linear_color_stop(rgb(0x1450c8), 1.),
+                );
+                let red_grad = linear_gradient(
+                    180.,
+                    linear_color_stop(rgb(0xf06554), 0.),
+                    linear_color_stop(rgb(0xc12718), 1.),
+                );
+                WindowButtonsPalette {
+                    min_bg: blue_grad.clone(),
+                    min_hover: rgb(0x4b91ff),
+                    min_active: rgb(0x1450c8),
+                    min_border: rgb(0xffffff).alpha(0.65),
+                    min_fg: rgb(0xffffff),
+                    max_bg: blue_grad,
+                    max_hover: rgb(0x4b91ff),
+                    max_active: rgb(0x1450c8),
+                    max_border: rgb(0xffffff).alpha(0.65),
+                    max_fg: rgb(0xffffff),
+                    close_bg: red_grad,
+                    close_hover: rgb(0xf06554),
+                    close_active: rgb(0xc12718),
+                    close_border: rgb(0xffffff).alpha(0.7),
+                    close_fg: rgb(0xffffff),
+                    traffic_border: rgb(0xffffff).alpha(0.65),
+                }
+            }
+            WindowButtonsStyle::Win98 => WindowButtonsPalette {
+                min_bg: rgb(0xc0c0c0).into(),
+                min_hover: rgb(0xd4d0c8),
+                min_active: rgb(0xa0a0a0),
+                min_border: rgb(0xffffff),
+                min_fg: rgb(0x111111),
+                max_bg: rgb(0xc0c0c0).into(),
+                max_hover: rgb(0xd4d0c8),
+                max_active: rgb(0xa0a0a0),
+                max_border: rgb(0xffffff),
+                max_fg: rgb(0x111111),
+                close_bg: rgb(0xc0c0c0).into(),
+                close_hover: rgb(0xd4d0c8),
+                close_active: rgb(0xa0a0a0),
+                close_border: rgb(0xffffff),
+                close_fg: rgb(0x111111),
+                traffic_border: rgb(0xffffff),
+            },
+            WindowButtonsStyle::Ubuntu => WindowButtonsPalette {
+                min_bg: rgb(0x4d444d).into(),
+                min_hover: rgb(0x635763),
+                min_active: rgb(0x3a323a),
+                min_border: rgb(0x635763),
+                min_fg: rgb(0xffffff),
+                max_bg: rgb(0x4d444d).into(),
+                max_hover: rgb(0x635763),
+                max_active: rgb(0x3a323a),
+                max_border: rgb(0x635763),
+                max_fg: rgb(0xffffff),
+                close_bg: if is_window_active {
+                    rgb(0xe95420).into()
+                } else {
+                    rgb(0x4d444d).into()
+                },
+                close_hover: rgb(0xf26e41),
+                close_active: rgb(0xc74316),
+                close_border: rgb(0xf26e41),
+                close_fg: rgb(0xffffff),
+                traffic_border: rgb(0x635763),
+            },
+            WindowButtonsStyle::Win11 => WindowButtonsPalette {
+                min_bg: tb.control_bg.alpha(0.).into(),
+                min_hover: tb.control_hover,
+                min_active: tb.control_active,
+                min_border: tb.border,
+                min_fg: tb.text_primary,
+                max_bg: tb.control_bg.alpha(0.).into(),
+                max_hover: tb.control_hover,
+                max_active: tb.control_active,
+                max_border: tb.border,
+                max_fg: tb.text_primary,
+                close_bg: tb.control_bg.alpha(0.).into(),
+                close_hover: self.window_close_hover,
+                close_active: self.window_close_hover,
+                close_border: tb.border,
+                close_fg: tb.text_primary,
+                traffic_border: tb.border,
+            },
+        }
+    }
+
+    pub fn window_buttons_preview(&self, style: WindowButtonsStyle) -> (Rgba, Rgba, Rgba) {
+        let pal = self.window_buttons_palette_for(style, true);
+        (pal.close_hover, pal.min_hover, pal.max_hover)
     }
 
     pub fn sidebar_palette(&self) -> SidebarPalette {

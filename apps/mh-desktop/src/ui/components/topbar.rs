@@ -4,10 +4,7 @@
 //! working Minimize / Maximize-Restore / Close controls, and
 //! YouTube's animated top loading progress slider.
 
-use gpui::{
-    AnyElement, BoxShadow, Context, Entity, FontWeight, WindowControlArea, div, linear_color_stop,
-    linear_gradient, prelude::*, px, relative, rgb,
-};
+use gpui::{AnyElement, BoxShadow, Context, Entity, FontWeight, WindowControlArea, div, prelude::*, px, relative};
 
 use crate::state::Route;
 use crate::strings::Strings;
@@ -18,7 +15,8 @@ use crate::ui::icons::{Icon, icon};
 use crate::ui::shell::AppShell;
 use crate::ui::text_input::TextInput;
 
-fn render_brand_badge(theme: Theme, tb: TopbarPalette) -> AnyElement {
+fn render_brand_badge(theme: Theme, _tb: TopbarPalette) -> AnyElement {
+    let lp = theme.logo_palette();
     match theme.logo_style {
         LogoStyle::Default => div()
             .flex()
@@ -27,11 +25,11 @@ fn render_brand_badge(theme: Theme, tb: TopbarPalette) -> AnyElement {
             .w(px(30.))
             .h(px(22.))
             .rounded(px(RADIUS_SM))
-            .bg(tb.brand_bg)
+            .bg(lp.bg)
             .shadow(vec![
-                BoxShadow::new(px(0.), px(2.), theme.primary.alpha(0.3).into()).blur_radius(px(8.)),
+                BoxShadow::new(px(0.), px(2.), lp.shadow.into()).blur_radius(px(8.)),
             ])
-            .child(icon(Icon::Play, 13., tb.brand_fg))
+            .child(icon(Icon::Play, 13., lp.fg))
             .into_any_element(),
         LogoStyle::MacOS => div()
             .flex()
@@ -40,17 +38,13 @@ fn render_brand_badge(theme: Theme, tb: TopbarPalette) -> AnyElement {
             .w(px(26.))
             .h(px(26.))
             .rounded(px(7.))
-            .bg(linear_gradient(
-                135.,
-                linear_color_stop(rgb(0x0a84ff), 0.),
-                linear_color_stop(rgb(0x5e5ce6), 1.),
-            ))
+            .bg(lp.bg)
             .border_1()
-            .border_color(rgb(0xffffff).alpha(0.28))
+            .border_color(lp.border)
             .shadow(vec![
-                BoxShadow::new(px(0.), px(2.), rgb(0x0a84ff).alpha(0.35).into()).blur_radius(px(8.)),
+                BoxShadow::new(px(0.), px(2.), lp.shadow.into()).blur_radius(px(8.)),
             ])
-            .child(icon(Icon::Play, 12., rgb(0xffffff)))
+            .child(icon(Icon::Play, 12., lp.fg))
             .into_any_element(),
         LogoStyle::ClassicMac => div()
             .flex()
@@ -59,100 +53,50 @@ fn render_brand_badge(theme: Theme, tb: TopbarPalette) -> AnyElement {
             .w(px(28.))
             .h(px(24.))
             .rounded(px(12.))
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(rgb(0x7ac7ff), 0.),
-                linear_color_stop(rgb(0x1b6be6), 1.),
-            ))
+            .bg(lp.bg)
             .border_1()
-            .border_color(rgb(0x164e9e))
-            .child(icon(Icon::Play, 12., rgb(0xffffff)))
+            .border_color(lp.border)
+            .child(icon(Icon::Play, 12., lp.fg))
             .into_any_element(),
-        LogoStyle::Win11 => div()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .items_center()
-            .gap(px(2.))
-            .w(px(24.))
-            .h(px(24.))
-            .rounded(px(5.))
-            .bg(tb.control_bg)
-            .border_1()
-            .border_color(tb.border)
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.))
-                    .child(div().w(px(7.)).h(px(7.)).rounded(px(1.5)).bg(rgb(0x0078d4)))
-                    .child(div().w(px(7.)).h(px(7.)).rounded(px(1.5)).bg(rgb(0x60cdff))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.))
-                    .child(div().w(px(7.)).h(px(7.)).rounded(px(1.5)).bg(rgb(0x60cdff)))
-                    .child(div().w(px(7.)).h(px(7.)).rounded(px(1.5)).bg(rgb(0x0078d4))),
-            )
-            .into_any_element(),
-        LogoStyle::WinXP => div()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .items_center()
-            .gap(px(2.))
-            .w(px(26.))
-            .h(px(24.))
-            .rounded(px(5.))
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(rgb(0xffffff).alpha(0.22), 0.),
-                linear_color_stop(rgb(0x000000).alpha(0.18), 1.),
-            ))
-            .border_1()
-            .border_color(rgb(0xffffff).alpha(0.45))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.))
-                    .child(div().w(px(7.)).h(px(7.)).rounded(px(1.)).bg(rgb(0xf25022)))
-                    .child(div().w(px(7.)).h(px(7.)).rounded(px(1.)).bg(rgb(0x7fba00))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.))
-                    .child(div().w(px(7.)).h(px(7.)).rounded(px(1.)).bg(rgb(0x00a4ef)))
-                    .child(div().w(px(7.)).h(px(7.)).rounded(px(1.)).bg(rgb(0xffb900))),
-            )
-            .into_any_element(),
-        LogoStyle::Win98 => div()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .items_center()
-            .gap(px(1.5))
-            .w(px(24.))
-            .h(px(22.))
-            .rounded(px(2.))
-            .bg(rgb(0xc0c0c0))
-            .border_1()
-            .border_color(rgb(0xffffff))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(1.5))
-                    .child(div().w(px(6.)).h(px(6.)).bg(rgb(0xe83b28)))
-                    .child(div().w(px(6.)).h(px(6.)).bg(rgb(0x63b81e))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(1.5))
-                    .child(div().w(px(6.)).h(px(6.)).bg(rgb(0x0088d1)))
-                    .child(div().w(px(6.)).h(px(6.)).bg(rgb(0xf5b400))),
-            )
-            .into_any_element(),
+        LogoStyle::Win11 | LogoStyle::WinXP | LogoStyle::Win98 => {
+            let (w, h, r, tile_r, gap) = match theme.logo_style {
+                LogoStyle::Win11 => (24., 24., 5., 1.5, 2.0),
+                LogoStyle::WinXP => (26., 24., 5., 1.0, 2.0),
+                _ => (24., 22., 2., 0.0, 1.5),
+            };
+            let tile_size = if theme.logo_style == LogoStyle::Win98 {
+                6.0
+            } else {
+                7.0
+            };
+            div()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .items_center()
+                .gap(px(gap))
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(r))
+                .bg(lp.bg)
+                .border_1()
+                .border_color(lp.border)
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(gap))
+                        .child(div().w(px(tile_size)).h(px(tile_size)).rounded(px(tile_r)).bg(lp.tile_tl))
+                        .child(div().w(px(tile_size)).h(px(tile_size)).rounded(px(tile_r)).bg(lp.tile_tr)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(gap))
+                        .child(div().w(px(tile_size)).h(px(tile_size)).rounded(px(tile_r)).bg(lp.tile_bl))
+                        .child(div().w(px(tile_size)).h(px(tile_size)).rounded(px(tile_r)).bg(lp.tile_br)),
+                )
+                .into_any_element()
+        }
         LogoStyle::Ubuntu => div()
             .flex()
             .items_center()
@@ -160,10 +104,10 @@ fn render_brand_badge(theme: Theme, tb: TopbarPalette) -> AnyElement {
             .w(px(26.))
             .h(px(26.))
             .rounded(px(999.))
-            .bg(rgb(0xe95420))
+            .bg(lp.bg)
             .border_1()
-            .border_color(rgb(0xffffff).alpha(0.35))
-            .child(icon(Icon::Play, 12., rgb(0xffffff)))
+            .border_color(lp.border)
+            .child(icon(Icon::Play, 12., lp.fg))
             .into_any_element(),
         LogoStyle::Minimal => div()
             .flex()
@@ -173,8 +117,8 @@ fn render_brand_badge(theme: Theme, tb: TopbarPalette) -> AnyElement {
             .h(px(24.))
             .rounded(px(999.))
             .border_1()
-            .border_color(tb.text_primary.alpha(0.65))
-            .child(icon(Icon::Play, 11., tb.text_primary))
+            .border_color(lp.border)
+            .child(icon(Icon::Play, 11., lp.fg))
             .into_any_element(),
     }
 }
@@ -186,47 +130,14 @@ fn render_window_buttons(
     tb: TopbarPalette,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
+    let wp = theme.window_buttons_palette(is_window_active);
     match theme.window_buttons {
         WindowButtonsStyle::MacOS | WindowButtonsStyle::ClassicMac => {
-            let is_classic = theme.window_buttons == WindowButtonsStyle::ClassicMac;
-            let size = if is_classic { 14. } else { 13. };
-            let inactive_dot = if theme.mode == crate::theme::ThemeMode::Dark {
-                rgb(0x4a4a4e)
+            let size = if theme.window_buttons == WindowButtonsStyle::ClassicMac {
+                14.
             } else {
-                rgb(0xc8c8cc)
+                13.
             };
-            let (close_bg, min_bg, max_bg): (gpui::Background, gpui::Background, gpui::Background) =
-                if !is_window_active {
-                    (
-                        inactive_dot.into(),
-                        inactive_dot.into(),
-                        inactive_dot.into(),
-                    )
-                } else if is_classic {
-                    (
-                        linear_gradient(
-                            180.,
-                            linear_color_stop(rgb(0xff8a80), 0.),
-                            linear_color_stop(rgb(0xe0342b), 1.),
-                        ),
-                        linear_gradient(
-                            180.,
-                            linear_color_stop(rgb(0xffe082), 0.),
-                            linear_color_stop(rgb(0xe59c12), 1.),
-                        ),
-                        linear_gradient(
-                            180.,
-                            linear_color_stop(rgb(0x7ee88e), 0.),
-                            linear_color_stop(rgb(0x1ea836), 1.),
-                        ),
-                    )
-                } else {
-                    (
-                        rgb(0xff5f57).into(),
-                        rgb(0xfebc2e).into(),
-                        rgb(0x28c840).into(),
-                    )
-                };
             div()
                 .group("traffic-lights")
                 .flex()
@@ -243,9 +154,9 @@ fn render_window_buttons(
                         .w(px(size))
                         .h(px(size))
                         .rounded(px(999.))
-                        .bg(close_bg)
+                        .bg(wp.close_bg)
                         .border_1()
-                        .border_color(rgb(0x000000).alpha(0.22))
+                        .border_color(wp.traffic_border)
                         .cursor_pointer()
                         .hover(|el| el.opacity(0.9))
                         .active(|el| el.opacity(0.65))
@@ -256,7 +167,7 @@ fn render_window_buttons(
                             div()
                                 .opacity(0.)
                                 .group_hover("traffic-lights", |el| el.opacity(1.))
-                                .child(icon(Icon::WindowClose, 8., rgb(0x4d0000))),
+                                .child(icon(Icon::WindowClose, 8., wp.close_fg)),
                         ),
                 )
                 .child(
@@ -268,9 +179,9 @@ fn render_window_buttons(
                         .w(px(size))
                         .h(px(size))
                         .rounded(px(999.))
-                        .bg(min_bg)
+                        .bg(wp.min_bg)
                         .border_1()
-                        .border_color(rgb(0x000000).alpha(0.22))
+                        .border_color(wp.traffic_border)
                         .cursor_pointer()
                         .hover(|el| el.opacity(0.9))
                         .active(|el| el.opacity(0.65))
@@ -281,7 +192,7 @@ fn render_window_buttons(
                             div()
                                 .opacity(0.)
                                 .group_hover("traffic-lights", |el| el.opacity(1.))
-                                .child(icon(Icon::WindowMinimize, 8., rgb(0x5c3c00))),
+                                .child(icon(Icon::WindowMinimize, 8., wp.min_fg)),
                         ),
                 )
                 .child(
@@ -293,9 +204,9 @@ fn render_window_buttons(
                         .w(px(size))
                         .h(px(size))
                         .rounded(px(999.))
-                        .bg(max_bg)
+                        .bg(wp.max_bg)
                         .border_1()
-                        .border_color(rgb(0x000000).alpha(0.22))
+                        .border_color(wp.traffic_border)
                         .cursor_pointer()
                         .hover(|el| el.opacity(0.9))
                         .active(|el| el.opacity(0.65))
@@ -311,258 +222,97 @@ fn render_window_buttons(
                             div()
                                 .opacity(0.)
                                 .group_hover("traffic-lights", |el| el.opacity(1.))
-                                .child(icon(Icon::Plus, 8., rgb(0x004d0e))),
+                                .child(icon(Icon::Plus, 8., wp.max_fg)),
                         ),
                 )
                 .into_any_element()
         }
-        WindowButtonsStyle::Win98 => div()
-            .flex()
-            .items_center()
-            .gap(px(3.))
-            .pr(px(SP_SM))
-            .child(
-                div()
-                    .id("win-minimize")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(22.))
-                    .h(px(20.))
-                    .rounded(px(1.))
-                    .bg(rgb(0xc0c0c0))
-                    .border_1()
-                    .border_color(rgb(0xffffff))
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(0xd4d0c8)))
-                    .active(|el| el.bg(rgb(0xa0a0a0)))
-                    .on_click(cx.listener(|_, _event, window, _| {
-                        window.minimize_window();
-                    }))
-                    .child(icon(Icon::WindowMinimize, 11., rgb(0x111111))),
-            )
-            .child(
-                div()
-                    .id("win-maximize")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(22.))
-                    .h(px(20.))
-                    .rounded(px(1.))
-                    .bg(rgb(0xc0c0c0))
-                    .border_1()
-                    .border_color(rgb(0xffffff))
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(0xd4d0c8)))
-                    .active(|el| el.bg(rgb(0xa0a0a0)))
-                    .on_click(cx.listener(|_, _event, window, cx| {
-                        if window.is_maximized() {
-                            restore_window(window);
-                        } else {
-                            window.zoom_window();
-                        }
-                        cx.notify();
-                    }))
-                    .child(icon(
-                        if is_maximized {
-                            Icon::WindowRestore
-                        } else {
-                            Icon::WindowMaximize
-                        },
-                        11.,
-                        rgb(0x111111),
-                    )),
-            )
-            .child(
-                div()
-                    .id("win-close")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(22.))
-                    .h(px(20.))
-                    .rounded(px(1.))
-                    .bg(rgb(0xc0c0c0))
-                    .border_1()
-                    .border_color(rgb(0xffffff))
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(0xd4d0c8)))
-                    .active(|el| el.bg(rgb(0xa0a0a0)))
-                    .on_click(cx.listener(|_, _event, window, _| {
-                        window.remove_window();
-                    }))
-                    .child(icon(Icon::WindowClose, 11., rgb(0x111111))),
-            )
-            .into_any_element(),
-        WindowButtonsStyle::Ubuntu => div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .pr(px(SP_SM))
-            .child(
-                div()
-                    .id("win-minimize")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(24.))
-                    .h(px(24.))
-                    .rounded(px(999.))
-                    .bg(rgb(0x4d444d))
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(0x635763)))
-                    .active(|el| el.opacity(0.75))
-                    .on_click(cx.listener(|_, _event, window, _| {
-                        window.minimize_window();
-                    }))
-                    .child(icon(Icon::WindowMinimize, 11., rgb(0xffffff))),
-            )
-            .child(
-                div()
-                    .id("win-maximize")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(24.))
-                    .h(px(24.))
-                    .rounded(px(999.))
-                    .bg(rgb(0x4d444d))
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(0x635763)))
-                    .active(|el| el.opacity(0.75))
-                    .on_click(cx.listener(|_, _event, window, cx| {
-                        if window.is_maximized() {
-                            restore_window(window);
-                        } else {
-                            window.zoom_window();
-                        }
-                        cx.notify();
-                    }))
-                    .child(icon(
-                        if is_maximized {
-                            Icon::WindowRestore
-                        } else {
-                            Icon::WindowMaximize
-                        },
-                        11.,
-                        rgb(0xffffff),
-                    )),
-            )
-            .child(
-                div()
-                    .id("win-close")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(24.))
-                    .h(px(24.))
-                    .rounded(px(999.))
-                    .bg(if is_window_active {
-                        rgb(0xe95420)
-                    } else {
-                        rgb(0x4d444d)
-                    })
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(0xf26e41)))
-                    .active(|el| el.opacity(0.75))
-                    .on_click(cx.listener(|_, _event, window, _| {
-                        window.remove_window();
-                    }))
-                    .child(icon(Icon::WindowClose, 11., rgb(0xffffff))),
-            )
-            .into_any_element(),
-        WindowButtonsStyle::WinXP => div()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .pr(px(SP_SM))
-            .child(
-                div()
-                    .id("win-minimize")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(26.))
-                    .h(px(24.))
-                    .rounded(px(4.))
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(rgb(0x4b91ff), 0.),
-                        linear_color_stop(rgb(0x1450c8), 1.),
-                    ))
-                    .border_1()
-                    .border_color(rgb(0xffffff).alpha(0.65))
-                    .cursor_pointer()
-                    .hover(|el| el.opacity(0.9))
-                    .active(|el| el.opacity(0.72))
-                    .on_click(cx.listener(|_, _event, window, _| {
-                        window.minimize_window();
-                    }))
-                    .child(icon(Icon::WindowMinimize, 12., rgb(0xffffff))),
-            )
-            .child(
-                div()
-                    .id("win-maximize")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(26.))
-                    .h(px(24.))
-                    .rounded(px(4.))
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(rgb(0x4b91ff), 0.),
-                        linear_color_stop(rgb(0x1450c8), 1.),
-                    ))
-                    .border_1()
-                    .border_color(rgb(0xffffff).alpha(0.65))
-                    .cursor_pointer()
-                    .hover(|el| el.opacity(0.9))
-                    .active(|el| el.opacity(0.72))
-                    .on_click(cx.listener(|_, _event, window, cx| {
-                        if window.is_maximized() {
-                            restore_window(window);
-                        } else {
-                            window.zoom_window();
-                        }
-                        cx.notify();
-                    }))
-                    .child(icon(
-                        if is_maximized {
-                            Icon::WindowRestore
-                        } else {
-                            Icon::WindowMaximize
-                        },
-                        12.,
-                        rgb(0xffffff),
-                    )),
-            )
-            .child(
-                div()
-                    .id("win-close")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(26.))
-                    .h(px(24.))
-                    .rounded(px(4.))
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(rgb(0xf06554), 0.),
-                        linear_color_stop(rgb(0xc12718), 1.),
-                    ))
-                    .border_1()
-                    .border_color(rgb(0xffffff).alpha(0.7))
-                    .cursor_pointer()
-                    .hover(|el| el.opacity(0.9))
-                    .active(|el| el.opacity(0.72))
-                    .on_click(cx.listener(|_, _event, window, _| {
-                        window.remove_window();
-                    }))
-                    .child(icon(Icon::WindowClose, 12., rgb(0xffffff))),
-            )
-            .into_any_element(),
+        WindowButtonsStyle::Win98 | WindowButtonsStyle::WinXP | WindowButtonsStyle::Ubuntu => {
+            let (w, h, r, gap, icon_sz) = match theme.window_buttons {
+                WindowButtonsStyle::Win98 => (22., 20., 1., 3., 11.),
+                WindowButtonsStyle::WinXP => (26., 24., 4., 4., 12.),
+                _ => (24., 24., 999., 6., 11.),
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(gap))
+                .pr(px(SP_SM))
+                .child(
+                    div()
+                        .id("win-minimize")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(r))
+                        .bg(wp.min_bg)
+                        .border_1()
+                        .border_color(wp.min_border)
+                        .cursor_pointer()
+                        .hover(move |el| el.bg(wp.min_hover))
+                        .active(move |el| el.bg(wp.min_active))
+                        .on_click(cx.listener(|_, _event, window, _| {
+                            window.minimize_window();
+                        }))
+                        .child(icon(Icon::WindowMinimize, icon_sz, wp.min_fg)),
+                )
+                .child(
+                    div()
+                        .id("win-maximize")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(r))
+                        .bg(wp.max_bg)
+                        .border_1()
+                        .border_color(wp.max_border)
+                        .cursor_pointer()
+                        .hover(move |el| el.bg(wp.max_hover))
+                        .active(move |el| el.bg(wp.max_active))
+                        .on_click(cx.listener(|_, _event, window, cx| {
+                            if window.is_maximized() {
+                                restore_window(window);
+                            } else {
+                                window.zoom_window();
+                            }
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            if is_maximized {
+                                Icon::WindowRestore
+                            } else {
+                                Icon::WindowMaximize
+                            },
+                            icon_sz,
+                            wp.max_fg,
+                        )),
+                )
+                .child(
+                    div()
+                        .id("win-close")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(r))
+                        .bg(wp.close_bg)
+                        .border_1()
+                        .border_color(wp.close_border)
+                        .cursor_pointer()
+                        .hover(move |el| el.bg(wp.close_hover))
+                        .active(move |el| el.bg(wp.close_active))
+                        .on_click(cx.listener(|_, _event, window, _| {
+                            window.remove_window();
+                        }))
+                        .child(icon(Icon::WindowClose, icon_sz, wp.close_fg)),
+                )
+                .into_any_element()
+        }
         WindowButtonsStyle::Win11 => div()
             .flex()
             .items_center()
