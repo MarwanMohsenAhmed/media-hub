@@ -24,3 +24,6 @@ mh-thumbnails.workspace = true
 mh-tools.workspace = true
 mh-youtube.workspace = true
 tokio.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true

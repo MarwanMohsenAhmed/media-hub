@@ -22,6 +22,7 @@ gpui = "0.3.0"
 anyhow = "1"
 async-channel = "2"
 directories = "6"
+winresource = "0.1"
 futures-util = "0.3"
 mh-router = { path = "engines/mh-router" }
 mh-storage = { path = "engines/mh-storage" }

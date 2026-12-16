@@ -1,22 +1,17 @@
 //! Embed the MediaHub icon into the Windows executable.
-//! Uses the Windows resource compiler when available; a no-op
-//! everywhere else so Linux builds stay unaffected.
+//! winresource auto-discovers rc.exe from the Windows SDK, so
+//! this works from any terminal, not only Developer PowerShell.
+//! A no-op everywhere else; Linux builds stay unaffected.
 fn main() {
     println!("cargo:rerun-if-changed=assets/mediahub.ico");
     #[cfg(windows)]
     {
-        let rc = "1 ICON \"assets/mediahub.ico\"\n";
-        let dir = std::env::var("OUT_DIR").unwrap_or_default();
-        let rc_path = std::path::Path::new(&dir).join("mediahub.rc");
-        let res_path = std::path::Path::new(&dir).join("mediahub.res");
-        if std::fs::write(&rc_path, rc).is_ok()
-            && std::process::Command::new("rc.exe")
-                .arg(format!("/fo{}", res_path.display()))
-                .arg(&rc_path)
-                .status()
-                .is_ok_and(|status| status.success())
-        {
-            println!("cargo:rustc-link-arg={}", res_path.display());
+        let mut resource = winresource::WindowsResource::new();
+        resource.set_icon("assets/mediahub.ico");
+        resource.set("ProductName", "MediaHub");
+        resource.set("FileDescription", "MediaHub - Watch, Download, Keep");
+        if let Err(error) = resource.compile() {
+            println!("cargo:warning=icon embedding failed: {error}");
         }
     }
 }
