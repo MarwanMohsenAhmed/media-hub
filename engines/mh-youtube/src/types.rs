@@ -78,10 +78,20 @@ pub struct VideoCard {
     pub channel_name: String,
     pub channel_id: String,
     pub thumbnail_url: String,
-    pub duration_secs: u64,
+    /// Video length in seconds, or `None` when unknown (e.g. `video_details`
+    /// responses or live broadcasts). Never uses `0` to mean unknown or live.
+    pub duration_secs: Option<u64>,
+    pub is_live: bool,
     pub views_text: String,
     pub published_text: String,
     pub watch_url: String,
+}
+
+impl VideoCard {
+    /// Formatted duration badge (`LIVE`, `M:SS`, `H:MM:SS`, or empty string).
+    pub fn duration_label(&self) -> String {
+        format_duration(self.duration_secs, self.is_live)
+    }
 }
 
 /// Full video page data: card, description, counts, related videos.
@@ -172,11 +182,17 @@ impl<T> Paged<T> {
 }
 
 /// Compact count formatting: `950`, `12.4K`, `3.5M`, `1.2B`.
+///
+/// Promotes boundary values like `999_950` to `1M` instead of `1000K`.
 pub fn format_compact_count(n: u64) -> String {
     const UNITS: [(u64, &str); 3] = [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")];
-    for (threshold, suffix) in UNITS {
+    for (index, &(threshold, suffix)) in UNITS.iter().enumerate() {
         if n >= threshold {
             let scaled = n as f64 / threshold as f64;
+            if scaled >= 999.95 && index > 0 {
+                let (_, next_suffix) = UNITS[index - 1];
+                return format!("1{next_suffix}");
+            }
             let text = format!("{scaled:.1}");
             let text = text.strip_suffix(".0").unwrap_or(&text);
             return format!("{text}{suffix}");
@@ -185,12 +201,16 @@ pub fn format_compact_count(n: u64) -> String {
     n.to_string()
 }
 
-/// Duration formatting: `0` is a livestream (`LIVE`), otherwise
-/// `M:SS` or `H:MM:SS`.
-pub fn format_duration(secs: u64) -> String {
-    if secs == 0 {
+/// Duration formatting: livestreams render as `LIVE`, known VOD durations as
+/// `M:SS` or `H:MM:SS`, and unknown VOD durations (`None`) as an empty string.
+/// A non-live video never renders as `LIVE`.
+pub fn format_duration(secs: Option<u64>, is_live: bool) -> String {
+    if is_live {
         return "LIVE".to_string();
     }
+    let Some(secs) = secs else {
+        return String::new();
+    };
     let hours = secs / 3600;
     let minutes = (secs % 3600) / 60;
     let seconds = secs % 60;

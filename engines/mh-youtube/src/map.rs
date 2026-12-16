@@ -28,6 +28,16 @@ macro_rules! map_module {
                     .unwrap_or_default()
             }
 
+            /// Format view counts for a video card, falling back to `"LIVE"` only
+            /// when the item is an active livestream with no viewer count.
+            pub fn format_views_text(view_count: Option<u64>, is_live: bool) -> String {
+                match view_count {
+                    Some(views) => format!("{} views", format_compact_count(views)),
+                    None if is_live => "LIVE".to_string(),
+                    None => String::new(),
+                }
+            }
+
             /// Convert a rustypipe video list item into a [`VideoCard`].
             pub fn map_video(v: rp::VideoItem) -> VideoCard {
                 let thumbnail_url = {
@@ -42,11 +52,7 @@ macro_rules! map_module {
                     Some(channel) => (channel.name, channel.id),
                     None => (String::new(), String::new()),
                 };
-                let views_text = match v.view_count {
-                    Some(views) => format!("{} views", format_compact_count(views)),
-                    None if v.is_live => "LIVE".to_string(),
-                    None => String::new(),
-                };
+                let views_text = format_views_text(v.view_count, v.is_live);
                 VideoCard {
                     watch_url: format!("https://www.youtube.com/watch?v={}", v.id),
                     id: v.id,
@@ -54,7 +60,8 @@ macro_rules! map_module {
                     channel_name,
                     channel_id,
                     thumbnail_url,
-                    duration_secs: u64::from(v.duration.unwrap_or(0)),
+                    duration_secs: v.duration.map(u64::from),
+                    is_live: v.is_live,
                     views_text,
                     published_text: v.publish_date_txt.unwrap_or_default(),
                 }
@@ -93,20 +100,25 @@ macro_rules! map_module {
                     .collect()
             }
 
+            /// Convert an upstream continuation endpoint into MediaHub's [`CursorEndpoint`].
+            pub fn to_cursor_endpoint(ep: paginator::ContinuationEndpoint) -> CursorEndpoint {
+                match ep {
+                    paginator::ContinuationEndpoint::Browse => CursorEndpoint::Browse,
+                    paginator::ContinuationEndpoint::Search => CursorEndpoint::Search,
+                    paginator::ContinuationEndpoint::Next => CursorEndpoint::Next,
+                    paginator::ContinuationEndpoint::MusicBrowse => CursorEndpoint::MusicBrowse,
+                    paginator::ContinuationEndpoint::MusicSearch => CursorEndpoint::MusicSearch,
+                    paginator::ContinuationEndpoint::MusicNext => CursorEndpoint::MusicNext,
+                    _ => CursorEndpoint::Browse,
+                }
+            }
+
             /// Extract a pagination cursor from a rustypipe paginator, if more
             /// pages exist.
             pub fn to_cursor<T>(paginator: &paginator::Paginator<T>) -> Option<PageCursor> {
                 paginator.ctoken.as_ref().map(|ctoken| PageCursor {
                     ctoken: ctoken.clone(),
-                    endpoint: match paginator.endpoint {
-                        paginator::ContinuationEndpoint::Browse => CursorEndpoint::Browse,
-                        paginator::ContinuationEndpoint::Search => CursorEndpoint::Search,
-                        paginator::ContinuationEndpoint::Next => CursorEndpoint::Next,
-                        paginator::ContinuationEndpoint::MusicBrowse => CursorEndpoint::MusicBrowse,
-                        paginator::ContinuationEndpoint::MusicSearch => CursorEndpoint::MusicSearch,
-                        paginator::ContinuationEndpoint::MusicNext => CursorEndpoint::MusicNext,
-                        _ => CursorEndpoint::Browse,
-                    },
+                    endpoint: to_cursor_endpoint(paginator.endpoint),
                     visitor_data: paginator.visitor_data.clone(),
                 })
             }
@@ -123,37 +135,25 @@ macro_rules! map_module {
                 }
             }
 
-            /// Parse a country code (case-insensitive); unknown codes fall back
-            /// to the US so a bad setting never breaks browsing.
+            /// Parse an ISO 3166-1 country code (case-insensitive) via `FromStr`.
+            /// Accepts `"UK"` as an alias for `"GB"`; unknown codes fall back to
+            /// `Country::Us` so a bad setting never breaks browsing.
             pub fn parse_country(code: &str) -> Country {
-                match code.trim().to_ascii_uppercase().as_str() {
-                    "EG" => Country::Eg,
-                    "SA" => Country::Sa,
-                    "AE" => Country::Ae,
-                    "GB" | "UK" => Country::Gb,
-                    "CA" => Country::Ca,
-                    "DE" => Country::De,
-                    "FR" => Country::Fr,
-                    "JP" => Country::Jp,
-                    "IN" => Country::In,
-                    "BR" => Country::Br,
-                    "AU" => Country::Au,
-                    _ => Country::Us,
-                }
+                let normalized = code.trim().to_ascii_uppercase();
+                let canonical = match normalized.as_str() {
+                    "UK" => "GB",
+                    other => other,
+                };
+                canonical.parse::<Country>().unwrap_or(Country::Us)
             }
 
-            /// Parse a language code (case-insensitive); unknown codes fall
-            /// back to English.
+            /// Parse an ISO 639-1 / BCP-47 language code (case-insensitive) via
+            /// `FromStr`; unknown codes fall back to `Language::En`.
             pub fn parse_language(code: &str) -> Language {
-                match code.trim().to_ascii_lowercase().as_str() {
-                    "ar" => Language::Ar,
-                    "de" => Language::De,
-                    "fr" => Language::Fr,
-                    "es" => Language::Es,
-                    "ja" => Language::Ja,
-                    "pt" => Language::Pt,
-                    _ => Language::En,
-                }
+                code.trim()
+                    .to_ascii_lowercase()
+                    .parse::<Language>()
+                    .unwrap_or(Language::En)
             }
         }
     };

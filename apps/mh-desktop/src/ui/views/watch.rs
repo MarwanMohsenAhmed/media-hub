@@ -106,7 +106,7 @@ fn related_row(
     let download_card = card.clone();
     let preset = QualityPreset::from_key(&shell.state.settings.default_preset);
     let meta = join_non_empty(vec![card.views_text.clone(), card.published_text.clone()]);
-    let duration_label = mh_youtube::format_duration(card.duration_secs);
+    let duration_label = mh_youtube::format_duration(card.duration_secs, card.is_live);
 
     div()
         .id(("related-row", idx))

@@ -834,10 +834,15 @@ fn print_videos(videos: &[VideoCard]) {
         return;
     }
     for (index, video) in videos.iter().take(15).enumerate() {
+        let duration = format_duration(video.duration_secs, video.is_live);
+        let badge = if duration.is_empty() {
+            String::new()
+        } else {
+            format!("[{duration}] ")
+        };
         println!(
-            "{:>2}. [{}] {}\n    {} · {}\n    {}",
+            "{:>2}. {badge}{}\n    {} · {}\n    {}",
             index + 1,
-            format_duration(video.duration_secs),
             video.title,
             video.channel_name,
             video.views_text,
@@ -894,11 +899,12 @@ async fn probe(url: &str) -> Result<()> {
     let engine = download_engine(resolve_output_dir(None)).await?;
     let media = engine.probe(url).await?;
     println!("{}", media.title);
-    println!(
-        "{} · {}",
-        media.uploader,
-        format_duration(media.duration_secs)
-    );
+    let duration = format_duration((media.duration_secs > 0).then_some(media.duration_secs), false);
+    if duration.is_empty() {
+        println!("{}", media.uploader);
+    } else {
+        println!("{} · {}", media.uploader, duration);
+    }
     for format in &media.formats {
         println!("[{}] {}", format.format_id, format.label);
     }

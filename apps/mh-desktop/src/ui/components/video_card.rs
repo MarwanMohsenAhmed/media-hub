@@ -40,7 +40,7 @@ pub fn render(
     let channel_id = card.channel_id.clone();
     let download_card = card.clone();
     let preset = QualityPreset::from_key(&shell.state.settings.default_preset);
-    let duration_label = mh_youtube::format_duration(card.duration_secs);
+    let duration_label = mh_youtube::format_duration(card.duration_secs, card.is_live);
     let just_added = shell.state.recently_queued.contains(&card.id);
 
     let thumbnail = div()

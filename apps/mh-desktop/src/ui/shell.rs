@@ -547,7 +547,7 @@ impl AppShell {
                             channel_name: info.card.channel_name.clone(),
                             channel_id: info.card.channel_id.clone(),
                             thumbnail_url: info.card.thumbnail_url.clone(),
-                            duration_secs: info.card.duration_secs,
+                            duration_secs: info.card.duration_secs.unwrap_or(0),
                             source_url: info.card.watch_url.clone(),
                             watched_at: now_epoch(),
                         };
