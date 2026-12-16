@@ -683,11 +683,14 @@ fn extract_error(stderr: &str) -> String {
             return clean_error_message(rest.trim());
         }
     }
+    // WARNING lines are not failures; surfacing one as the error
+    // (seen live when Ctrl+C interrupted a download whose only
+    // stderr was an unknown-codec warning) misleads the user.
     let fallback = stderr
         .lines()
         .map(str::trim)
-        .rfind(|line| !line.is_empty())
-        .unwrap_or("yt-dlp failed without an error message");
+        .rfind(|line| !line.is_empty() && !line.starts_with("WARNING:"))
+        .unwrap_or("download interrupted or yt-dlp failed without an error message");
     clean_error_message(fallback)
 }
 
